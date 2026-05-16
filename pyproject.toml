@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sclera"
+version = "0.1.0"
+description = "Sclera SDK for Python - define actions, connect clients, and execute across devices."
+requires-python = ">=3.9"
+license = { text = "MIT" }
+dependencies = [
+    "websockets>=12.0",
+    "httpx>=0.27.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest"]
