@@ -1,0 +1,11 @@
+Metadata-Version: 2.4
+Name: sclera
+Version: 0.1.0
+Summary: Sclera SDK for Python - define actions, connect clients, and execute across devices.
+License: MIT
+Requires-Python: >=3.9
+Requires-Dist: websockets>=12.0
+Requires-Dist: httpx>=0.27.0
+Requires-Dist: cryptography>=42.0.0
+Provides-Extra: dev
+Requires-Dist: pytest; extra == "dev"
