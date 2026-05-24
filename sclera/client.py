@@ -147,7 +147,7 @@ class ScleraClient:
                 listener.get("subscriptionId"),
             )
 
-    async def emitEvent(self, eventId, payload):
+    async def emitEvent(self, eventId, payload, targetListenerIds=None, targetUserIds=None):
         channel_key = self._emitter_channel_keys.get(eventId)
         if not channel_key:
             raise ValueError(f'Event "{eventId}" not registered. Call registerEvents() first.')
@@ -163,6 +163,8 @@ class ScleraClient:
             "encryptedPayload": base64.b64encode(ciphertext).decode("ascii"),
             "iv": base64.b64encode(iv).decode("ascii"),
             "authTag": base64.b64encode(auth_tag).decode("ascii"),
+            "targetListenerIds": targetListenerIds,
+            "targetUserIds": targetUserIds,
         })
 
     # Event system - Listener

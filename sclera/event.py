@@ -54,10 +54,10 @@ class Event:
         self._client = client
         return self
 
-    async def emit(self, payload: dict):
+    async def emit(self, payload: dict, targetListenerIds: list[str] = None, targetUserIds: list[str] = None):
         if not self._client:
             raise RuntimeError(f'Event "{self._id}" is not registered. Call registerEvents() first.')
-        return await self._client.emitEvent(self._id, payload)
+        return await self._client.emitEvent(self._id, payload, targetListenerIds, targetUserIds)
 
     def export(self) -> dict:
         if not self._id:
