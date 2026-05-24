@@ -8,12 +8,8 @@ class EventPayloadVariable:
         self._description = None
         self._type = "string"
         self._required = False
-        self._defaultValue = None
+        self._default_value = None
         self._has_default = False
-
-    @property
-    def id(self):
-        return self._id
 
     def setId(self, id: str):
         if not isinstance(id, str) or len(id) == 0:
@@ -45,12 +41,18 @@ class EventPayloadVariable:
         self._required = required
         return self
 
-    def setDefaultValue(self, defaultValue):
-        self._defaultValue = defaultValue
+    def setDefaultValue(self, value):
+        self._default_value = value
         self._has_default = True
         return self
 
+    @property
+    def id(self):
+        return self._id
+
     def export(self) -> dict:
+        if not self._id:
+            raise ValueError("EventPayloadVariable requires an id")
         if not self._name:
             raise ValueError("EventPayloadVariable requires a name")
 
@@ -59,8 +61,10 @@ class EventPayloadVariable:
             "type": self._type,
             "required": self._required,
         }
+
         if self._description is not None:
             obj["description"] = self._description
         if self._has_default:
-            obj["default"] = self._defaultValue
+            obj["default"] = self._default_value
+
         return obj

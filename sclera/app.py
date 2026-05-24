@@ -1,15 +1,14 @@
 import base64
 import hashlib
 import hmac
-import json
-import os
 import time
-from typing import Any, Callable, Optional
-
 import httpx
-from cryptography.hazmat.primitives import hashes, serialization
+import secrets
+import json
+
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 
 class WebhookSignatureError(Exception):
@@ -21,26 +20,20 @@ class App:
         self,
         clientId,
         clientSecret,
-        scleraUrl="http://localhost:3000",
-        apiBasePath="",
+        scleraUrl="https://apisclera.darye.dev",
         webhookSigningSecret=None,
     ):
-        base = scleraUrl.rstrip("/")
-        path = (apiBasePath or "").strip("/")
-        self._scleraUrl = f"{base}/{path}" if path else base
         self._clientId = clientId
         self._clientSecret = clientSecret
+        self._scleraUrl = scleraUrl
         self._webhookSigningSecret = webhookSigningSecret
-        self._actions: dict = {}
-        self._events: dict = {}
+        self._actions = {}
+        self._event_handlers = {}
 
         self._ecdh_private = ec.generate_private_key(ec.SECP256R1())
-        self._emitter_channel_keys: dict[str, bytes] = {}
-        self._channel_keys: dict[str, bytes] = {}
-        self._event_callbacks: dict[str, Callable] = {}
-        self._event_handlers: dict[str, list[Callable]] = {}
-
-    # ── Actions ───────────────────────────────────────────────────────────────
+        self._emitter_channel_keys = {}
+        self._channel_keys = {}
+        self._event_callbacks = {}
 
     async def registerActions(self, actions):
         for action in actions:
@@ -80,156 +73,172 @@ class App:
                 },
                 json={
                     "actions": [
-                        {
-                            "action": actionId,
-                            "parameters": parameters or {},
-                            "timeout": timeout,
-                        }
+                        {"action": actionId, "parameters": parameters or {}, "timeout": timeout}
                     ]
                 },
             )
             response.raise_for_status()
             return response.json()
 
-    # ── Events — emitter ──────────────────────────────────────────────────────
+    # Event system - Emitter
 
     async def registerEvents(self, events):
         for event in events:
             if event.id not in self._emitter_channel_keys:
-                self._emitter_channel_keys[event.id] = os.urandom(32)
-            event._bind_client(self)
-            self._events[event.id] = event
+                self._emitter_channel_keys[event.id] = secrets.token_bytes(32)
+            event._bindClient(self)
 
-        response = await self._put("/events/types", [e.export() for e in events])
-        listeners = response.get("listeners") or []
-        await asyncio_gather(
-            *[
-                self._send_auth_grant(
-                    l["listenerClientId"],
-                    l["listenerPubKey"],
-                    l["eventId"],
-                    l.get("subscriptionId"),
-                )
-                for l in listeners
-            ]
-        )
-        return response
+        async with httpx.AsyncClient() as client:
+            response = await client.put(
+                f"{self._scleraUrl}/events/types",
+                headers={
+                    "Authorization": self._basic_auth(),
+                    "Content-Type": "application/json",
+                },
+                json=[e.export() for e in events],
+            )
+            response.raise_for_status()
+            payload = response.json()
 
-    async def emit_event(self, eventId: str, payload: dict):
-        channel_key = self._emitter_channel_keys.get(eventId)
-        if not channel_key:
-            raise RuntimeError(
-                f'Event "{eventId}" not registered. Call registerEvents() first.'
+        listeners = payload.get("listeners", []) if isinstance(payload, dict) else []
+        for listener in listeners:
+            await self._send_auth_grant(
+                listener.get("listenerClientId"),
+                listener.get("listenerPubKey"),
+                listener.get("eventId"),
+                listener.get("subscriptionId"),
             )
 
-        iv = os.urandom(12)
+    async def emitEvent(self, eventId, payload, targetListenerIds=None, targetUserIds=None):
+        channel_key = self._emitter_channel_keys.get(eventId)
+        if not channel_key:
+            raise ValueError(f'Event "{eventId}" not registered. Call registerEvents() first.')
+
+        iv = secrets.token_bytes(12)
         aesgcm = AESGCM(channel_key)
-        ct = aesgcm.encrypt(iv, json.dumps(payload).encode("utf-8"), None)
-        auth_tag = ct[-16:]
-        ciphertext = ct[:-16]
+        plaintext = json.dumps(payload).encode("utf-8")
+        encrypted = aesgcm.encrypt(iv, plaintext, None)
+        ciphertext, auth_tag = encrypted[:-16], encrypted[-16:]
 
-        return await self._post(
-            "/events/emit",
-            {
-                "eventId": eventId,
-                "encryptedPayload": base64.b64encode(ciphertext).decode(),
-                "iv": base64.b64encode(iv).decode(),
-                "authTag": base64.b64encode(auth_tag).decode(),
-            },
+        async with httpx.AsyncClient() as client:
+            response = await client.post(
+                f"{self._scleraUrl}/events/emit",
+                headers={
+                    "Authorization": self._basic_auth(),
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "eventId": eventId,
+                    "encryptedPayload": base64.b64encode(ciphertext).decode("ascii"),
+                    "iv": base64.b64encode(iv).decode("ascii"),
+                    "authTag": base64.b64encode(auth_tag).decode("ascii"),
+                    "targetListenerIds": targetListenerIds,
+                    "targetUserIds": targetUserIds,
+                },
+            )
+            response.raise_for_status()
+            return response.json()
+
+    # Event system - Listener
+
+    async def subscribeToEvent(self, emitterId, eventId, handler):
+        listener_pub = self._ecdh_private.public_key().public_bytes(
+            Encoding.X962, PublicFormat.UncompressedPoint
         )
-
-    # ── Events — listener ─────────────────────────────────────────────────────
-
-    async def subscribe_to_event(self, emitterId: str, eventId: str, handler: Callable):
-        listener_pub_key = self._ecdh_public_b64()
         self._event_callbacks[f"{emitterId}:{eventId}"] = handler
-        return await self._post(
-            "/events/subscribe",
-            {
-                "emitterId": emitterId,
-                "eventId": eventId,
-                "listenerPubKey": listener_pub_key,
-            },
-        )
+        async with httpx.AsyncClient() as client:
+            response = await client.post(
+                f"{self._scleraUrl}/events/subscribe",
+                headers={
+                    "Authorization": self._basic_auth(),
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "emitterId": emitterId,
+                    "eventId": eventId,
+                    "listenerPubKey": base64.b64encode(listener_pub).decode("ascii"),
+                },
+            )
+            response.raise_for_status()
+            return response.json()
 
-    async def unsubscribe_from_event(self, emitterId: str, eventId: str):
+    async def unsubscribeFromEvent(self, emitterId, eventId):
         self._channel_keys.pop(f"{emitterId}:{eventId}", None)
         self._event_callbacks.pop(f"{emitterId}:{eventId}", None)
-        return await self._post(
-            "/events/unsubscribe",
-            {"emitterId": emitterId, "eventId": eventId},
-        )
+        async with httpx.AsyncClient() as client:
+            response = await client.post(
+                f"{self._scleraUrl}/events/unsubscribe",
+                headers={
+                    "Authorization": self._basic_auth(),
+                    "Content-Type": "application/json",
+                },
+                json={"emitterId": emitterId, "eventId": eventId},
+            )
+            response.raise_for_status()
+            return response.json()
 
-    # ── Webhook handling ──────────────────────────────────────────────────────
+    # Event system - Authorizer
 
-    async def process_webhook(
-        self,
-        body: dict,
-        raw_body: "bytes | str | None" = None,
-        headers: "dict | None" = None,
-    ) -> tuple[int, Any]:
-        """
-        Handle a Sclera webhook POST body ({ type, data }).
-        Returns (status_code, response_body).
-        """
-        if self._webhookSigningSecret is not None:
-            if raw_body is None or headers is None:
-                raise ValueError(
-                    "raw_body and headers are required when webhookSigningSecret is set"
-                )
-            try:
-                self.verify_webhook_signature(
-                    raw_body=raw_body,
-                    headers=headers,
-                    signing_secret=self._webhookSigningSecret,
-                )
-            except WebhookSignatureError as err:
-                return 401, {"error": {"message": str(err)}}
+    async def getPendingRequests(self):
+        async with httpx.AsyncClient() as client:
+            response = await client.get(
+                f"{self._scleraUrl}/events/pending",
+                headers={"Authorization": self._basic_auth()},
+            )
+            response.raise_for_status()
+            return response.json()
 
-        msg_type = body.get("type")
-        data = body.get("data") or {}
+    async def approveSubscription(self, subscriptionId):
+        async with httpx.AsyncClient() as client:
+            response = await client.post(
+                f"{self._scleraUrl}/events/approve",
+                headers={
+                    "Authorization": self._basic_auth(),
+                    "Content-Type": "application/json",
+                },
+                json={"subscriptionId": subscriptionId},
+            )
+            response.raise_for_status()
+            return response.json()
 
-        if msg_type == "actions/plsExec":
-            action_name = data.get("action")
-            parameters = data.get("parameters") or {}
-            caller = data.get("caller")
-            action = self._actions.get(action_name)
-            if not action:
-                return 404, {"error": {"message": f"Unknown action: {action_name}"}}
-            try:
-                result = await action.exec(parameters, caller)
-                return 200, result
-            except Exception as err:
-                return 500, {"error": {"message": str(err)}}
+    async def rejectSubscription(self, subscriptionId):
+        async with httpx.AsyncClient() as client:
+            response = await client.post(
+                f"{self._scleraUrl}/events/reject",
+                headers={
+                    "Authorization": self._basic_auth(),
+                    "Content-Type": "application/json",
+                },
+                json={"subscriptionId": subscriptionId},
+            )
+            response.raise_for_status()
+            return response.json()
 
-        if msg_type == "events/subGranted":
-            await self._handle_sub_granted(data)
-            return 200, {"ok": True}
+    async def revokeSubscription(self, listenerClientId, eventId, emitterId):
+        async with httpx.AsyncClient() as client:
+            response = await client.post(
+                f"{self._scleraUrl}/events/revoke",
+                headers={
+                    "Authorization": self._basic_auth(),
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "listenerClientId": listenerClientId,
+                    "eventId": eventId,
+                    "emitterId": emitterId,
+                },
+            )
+            response.raise_for_status()
+            return response.json()
 
-        if msg_type == "events/authGrant":
-            self._handle_auth_grant(data)
-            return 200, {"ok": True}
-
-        if msg_type == "events/incoming":
-            self._handle_incoming(data)
-            return 200, {"ok": True}
-
-        if msg_type == "events/subRequest":
-            self._emit_handler("events/subRequest", data)
-            return 200, {"ok": True}
-
-        if msg_type == "events/subscriptionRevoked":
-            key = f"{data.get('emitterId')}:{data.get('eventId')}"
-            self._channel_keys.pop(key, None)
-            self._event_callbacks.pop(key, None)
-            self._emit_handler("events/subscriptionRevoked", data)
-            return 200, {"ok": True}
-
-        if msg_type == "events/subscriptionRejected":
-            self._emit_handler("events/subscriptionRejected", data)
-            return 200, {"ok": True}
-
-        return 200, {"ok": True}
+    async def getSubscriptions(self):
+        async with httpx.AsyncClient() as client:
+            response = await client.get(
+                f"{self._scleraUrl}/events/subscriptions",
+                headers={"Authorization": self._basic_auth()},
+            )
+            response.raise_for_status()
+            return response.json()
 
     async def handle_webhook(
         self,
@@ -237,17 +246,65 @@ class App:
         raw_body: "bytes | str | None" = None,
         headers: "dict | None" = None,
     ) -> dict:
-        """Legacy helper: expects flat { action, parameters, caller } body."""
+        """
+        Call from your HTTP framework with the parsed body dict.
+
+        When webhookSigningSecret was set on this App, raw_body and headers
+        are required and the signature is verified before executing the action.
+
+        Example (FastAPI):
+            @app.post("/webhook")
+            async def webhook(request: Request):
+                raw = await request.body()
+                body = json.loads(raw)
+                return await sclera_app.handle_webhook(body, raw_body=raw, headers=dict(request.headers))
+        """
         if self._webhookSigningSecret is not None:
             if raw_body is None or headers is None:
                 raise ValueError(
                     "raw_body and headers are required when webhookSigningSecret is set"
                 )
-            self.verify_webhook_signature(
+            App.verify_webhook_signature(
                 raw_body=raw_body,
                 headers=headers,
                 signing_secret=self._webhookSigningSecret,
             )
+        if "type" in body and "data" in body:
+            type_ = body.get("type")
+            data = body.get("data")
+
+            if type_ == "events/subGranted":
+                self._handle_sub_granted(data)
+                return {"ok": True}
+            if type_ == "events/authGrant":
+                self._handle_auth_grant(data)
+                return {"ok": True}
+            if type_ == "events/incoming":
+                self._handle_incoming(data)
+                return {"ok": True}
+            if type_ == "events/subRequest":
+                self._emit("events/subRequest", data)
+                return {"ok": True}
+            if type_ == "events/subscriptionRevoked":
+                self._channel_keys.pop(f"{data.get('emitterId')}:{data.get('eventId')}", None)
+                self._event_callbacks.pop(f"{data.get('emitterId')}:{data.get('eventId')}", None)
+                self._emit("events/subscriptionRevoked", data)
+                return {"ok": True}
+            if type_ == "events/subscriptionRejected":
+                self._emit("events/subscriptionRejected", data)
+                return {"ok": True}
+            if type_ == "actions/plsExec":
+                action_name = data.get("action")
+                parameters = data.get("parameters", {})
+                caller = data.get("caller")
+                action = self._actions.get(action_name)
+                try:
+                    if not action:
+                        raise ValueError(f"Unknown action: {action_name}")
+                    return await action.exec(parameters, caller)
+                except Exception as exc:
+                    return {"error": {"message": str(exc)}}
+            return {"ok": True}
 
         action_name = body.get("action")
         parameters = body.get("parameters", {})
@@ -259,11 +316,118 @@ class App:
 
         return await action.exec(parameters, caller)
 
-    def on(self, event: str, handler: Callable):
-        if event not in self._event_handlers:
-            self._event_handlers[event] = []
-        self._event_handlers[event].append(handler)
+    # SDK event emitter
+
+    def on(self, event, handler):
+        self._event_handlers.setdefault(event, []).append(handler)
         return self
+
+    def _emit(self, event, *args):
+        for handler in self._event_handlers.get(event, []):
+            handler(*args)
+
+    # Internal crypto helpers
+
+    async def _send_auth_grant(self, listener_client_id, listener_pub_key, event_id, subscription_id=None):
+        if not listener_client_id or not listener_pub_key or not event_id:
+            return
+
+        channel_key = self._emitter_channel_keys.get(event_id)
+        if not channel_key:
+            return
+
+        ephemeral = ec.generate_private_key(ec.SECP256R1())
+        listener_pub = ec.EllipticCurvePublicKey.from_encoded_point(
+            ec.SECP256R1(), base64.b64decode(listener_pub_key)
+        )
+        shared_secret = ephemeral.exchange(ec.ECDH(), listener_pub)
+        encrypt_key = hashlib.sha256(shared_secret).digest()
+
+        iv = secrets.token_bytes(12)
+        aesgcm = AESGCM(encrypt_key)
+        encrypted = aesgcm.encrypt(iv, channel_key, None)
+        ciphertext, auth_tag = encrypted[:-16], encrypted[-16:]
+
+        async with httpx.AsyncClient() as client:
+            response = await client.post(
+                f"{self._scleraUrl}/events/authGrant",
+                headers={
+                    "Authorization": self._basic_auth(),
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "targetListenerClientId": listener_client_id,
+                    "subscriptionId": subscription_id,
+                    "eventId": event_id,
+                    "encryptedKey": base64.b64encode(ciphertext).decode("ascii"),
+                    "iv": base64.b64encode(iv).decode("ascii"),
+                    "authTag": base64.b64encode(auth_tag).decode("ascii"),
+                    "emitterPubKey": base64.b64encode(
+                        ephemeral.public_key().public_bytes(
+                            Encoding.X962, PublicFormat.UncompressedPoint
+                        )
+                    ).decode("ascii"),
+                },
+            )
+            response.raise_for_status()
+
+    def _handle_sub_granted(self, data):
+        listener_client_id = data.get("listenerClientId")
+        listener_pub_key = data.get("listenerPubKey")
+        event_id = data.get("eventId")
+        subscription_id = data.get("subscriptionId")
+        try:
+            import asyncio
+
+            asyncio.create_task(
+                self._send_auth_grant(listener_client_id, listener_pub_key, event_id, subscription_id)
+            )
+        except RuntimeError:
+            pass
+
+    def _handle_auth_grant(self, data):
+        emitter_id = data.get("emitterId")
+        event_id = data.get("eventId")
+        encrypted_key = data.get("encryptedKey")
+        iv = data.get("iv")
+        auth_tag = data.get("authTag")
+        emitter_pub_key = data.get("emitterPubKey")
+
+        try:
+            emitter_pub = ec.EllipticCurvePublicKey.from_encoded_point(
+                ec.SECP256R1(), base64.b64decode(emitter_pub_key)
+            )
+            shared_secret = self._ecdh_private.exchange(ec.ECDH(), emitter_pub)
+            decrypt_key = hashlib.sha256(shared_secret).digest()
+
+            aesgcm = AESGCM(decrypt_key)
+            ciphertext = base64.b64decode(encrypted_key) + base64.b64decode(auth_tag)
+            plain = aesgcm.decrypt(base64.b64decode(iv), ciphertext, None)
+            self._channel_keys[f"{emitter_id}:{event_id}"] = plain
+        except Exception:
+            pass
+
+    def _handle_incoming(self, data):
+        emitter_id = data.get("emitterId")
+        event_id = data.get("eventId")
+        encrypted_payload = data.get("encryptedPayload")
+        iv = data.get("iv")
+        auth_tag = data.get("authTag")
+        channel_key = self._channel_keys.get(f"{emitter_id}:{event_id}")
+        if not channel_key:
+            return
+
+        try:
+            aesgcm = AESGCM(channel_key)
+            ciphertext = base64.b64decode(encrypted_payload) + base64.b64decode(auth_tag)
+            plain = aesgcm.decrypt(base64.b64decode(iv), ciphertext, None)
+            payload = json.loads(plain.decode("utf-8"))
+            handler = self._event_callbacks.get(f"{emitter_id}:{event_id}")
+            if handler:
+                handler(payload)
+            self._emit("events/incoming", {"emitterId": emitter_id, "eventId": event_id, "payload": payload})
+        except Exception:
+            pass
 
     @staticmethod
     def verify_webhook_signature(
@@ -272,6 +436,19 @@ class App:
         signing_secret: str,
         tolerance_seconds: int = 300,
     ) -> None:
+        """
+        Verifies a Sclera webhook signature.
+        Raises WebhookSignatureError on failure; returns None on success.
+
+        Headers are matched case-insensitively.
+
+        Args:
+            raw_body:         Raw request body (bytes or str).
+            headers:          Request headers dict (case-insensitive lookup is performed).
+            signing_secret:   Plain-text webhook signing secret (SCLERA_WEBHOOK_SIGNING_SECRET).
+            tolerance_seconds: Maximum clock skew tolerated in seconds (default: 300).
+        """
+        # Normalise headers to lowercase for case-insensitive access
         lower_headers = {k.lower(): v for k, v in headers.items()}
 
         sig_header = lower_headers.get("x-sclera-signature")
@@ -304,160 +481,8 @@ class App:
         if not hmac.compare_digest(expected, sig_header):
             raise WebhookSignatureError("Webhook signature mismatch")
 
-    # ── Internal crypto / HTTP ─────────────────────────────────────────────────
-
-    def _ecdh_public_b64(self) -> str:
-        pub = self._ecdh_private.public_key()
-        raw = pub.public_bytes(
-            encoding=serialization.Encoding.X962,
-            format=serialization.PublicFormat.UncompressedPoint,
-        )
-        return base64.b64encode(raw).decode()
-
-    @staticmethod
-    def _pub_key_from_b64(b64_key: str):
-        raw = base64.b64decode(b64_key)
-        return ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), raw)
-
-    @staticmethod
-    def _derive_shared_key(private_key, peer_b64: str) -> bytes:
-        peer = App._pub_key_from_b64(peer_b64)
-        shared = private_key.exchange(ec.ECDH(), peer)
-        return hashlib.sha256(shared).digest()
-
-    async def _send_auth_grant(
-        self,
-        listener_client_id: str,
-        listener_pub_key: str,
-        event_id: str,
-        subscription_id: Optional[str] = None,
-    ):
-        channel_key = self._emitter_channel_keys.get(event_id)
-        if not channel_key:
-            return
-
-        ephemeral = ec.generate_private_key(ec.SECP256R1())
-        encrypt_key = self._derive_shared_key(ephemeral, listener_pub_key)
-
-        iv = os.urandom(12)
-        aesgcm = AESGCM(encrypt_key)
-        ct = aesgcm.encrypt(iv, channel_key, None)
-        auth_tag = ct[-16:]
-        ciphertext = ct[:-16]
-
-        await self._post(
-            "/events/authGrant",
-            {
-                "targetListenerClientId": listener_client_id,
-                "subscriptionId": subscription_id,
-                "eventId": event_id,
-                "encryptedKey": base64.b64encode(ciphertext).decode(),
-                "iv": base64.b64encode(iv).decode(),
-                "authTag": base64.b64encode(auth_tag).decode(),
-                "emitterPubKey": base64.b64encode(
-                    ephemeral.public_key().public_bytes(
-                        encoding=serialization.Encoding.X962,
-                        format=serialization.PublicFormat.UncompressedPoint,
-                    )
-                ).decode(),
-            },
-        )
-
-    async def _handle_sub_granted(self, data: dict):
-        try:
-            await self._send_auth_grant(
-                data["listenerClientId"],
-                data["listenerPubKey"],
-                data["eventId"],
-                data.get("subscriptionId"),
-            )
-        except Exception as err:
-            print(f"[sclera/app] Failed to send authGrant: {err}")
-
-    def _handle_auth_grant(self, data: dict):
-        try:
-            decrypt_key = self._derive_shared_key(
-                self._ecdh_private, data["emitterPubKey"]
-            )
-            iv = base64.b64decode(data["iv"])
-            auth_tag = base64.b64decode(data["authTag"])
-            ciphertext = base64.b64decode(data["encryptedKey"])
-            aesgcm = AESGCM(decrypt_key)
-            channel_key = aesgcm.decrypt(iv, ciphertext + auth_tag, None)
-            key = f"{data['emitterId']}:{data['eventId']}"
-            self._channel_keys[key] = channel_key
-        except Exception as err:
-            print(
-                f"[sclera/app] Failed to decrypt authGrant for "
-                f"{data.get('emitterId')}:{data.get('eventId')}: {err}"
-            )
-
-    def _handle_incoming(self, data: dict):
-        key = f"{data['emitterId']}:{data['eventId']}"
-        channel_key = self._channel_keys.get(key)
-        if not channel_key:
-            return
-        try:
-            iv = base64.b64decode(data["iv"])
-            auth_tag = base64.b64decode(data["authTag"])
-            ciphertext = base64.b64decode(data["encryptedPayload"])
-            aesgcm = AESGCM(channel_key)
-            plain = aesgcm.decrypt(iv, ciphertext + auth_tag, None)
-            payload = json.loads(plain.decode("utf-8"))
-
-            handler = self._event_callbacks.get(key)
-            if handler:
-                handler(payload)
-            self._emit_handler(
-                "events/incoming",
-                {"emitterId": data["emitterId"], "eventId": data["eventId"], "payload": payload},
-            )
-        except Exception as err:
-            print(
-                f"[sclera/app] Failed to decrypt event "
-                f"{data.get('emitterId')}:{data.get('eventId')}: {err}"
-            )
-
-    def _emit_handler(self, event: str, *args):
-        for handler in self._event_handlers.get(event, []):
-            handler(*args)
-
-    async def _post(self, path: str, body: dict):
-        async with httpx.AsyncClient() as client:
-            response = await client.post(
-                f"{self._scleraUrl}{path}",
-                headers={
-                    "Authorization": self._basic_auth(),
-                    "Content-Type": "application/json",
-                },
-                json=body,
-            )
-            response.raise_for_status()
-            return response.json()
-
-    async def _put(self, path: str, body):
-        async with httpx.AsyncClient() as client:
-            response = await client.put(
-                f"{self._scleraUrl}{path}",
-                headers={
-                    "Authorization": self._basic_auth(),
-                    "Content-Type": "application/json",
-                },
-                json=body,
-            )
-            response.raise_for_status()
-            return response.json()
-
     def _basic_auth(self):
         token = base64.b64encode(
             f"{self._clientId}:{self._clientSecret}".encode()
         ).decode()
         return f"Basic {token}"
-
-
-async def asyncio_gather(*coros):
-    import asyncio
-
-    if not coros:
-        return
-    await asyncio.gather(*coros)
