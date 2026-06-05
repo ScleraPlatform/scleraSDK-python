@@ -1,49 +1,72 @@
 from .event_payload_variable import EventPayloadVariable
+from .mutable_resource import MutableResource
+from .resource_id import parse_resource_ctor_arg, require_resource_id
 
 
-class Event:
-    def __init__(self):
-        self._id = None
+class Event(MutableResource):
+    def __init__(self, arg=None):
+        super().__init__()
+        opts = parse_resource_ctor_arg(arg)
+        self._id = require_resource_id(opts.get("id"), "Event")
         self._name = None
         self._description = None
         self._autoAccept = True
-        self._payload_variables: list[EventPayloadVariable] = []
+        self._payload_variables = []
         self._client = None
+        self._registered_emitters = set()
+        self._payload_var_unsubs = {}
 
-    def setId(self, id: str):
-        if not isinstance(id, str) or len(id) == 0:
-            raise ValueError("Event id must be a non-empty string")
-        self._id = id
-        return self
+        if opts.get("name"):
+            self.setName(opts["name"], {"sync": False})
+        if opts.get("description") is not None:
+            self.setDescription(opts["description"], {"sync": False})
+        if opts.get("autoAccept") is not None:
+            self.setAutoAccept(opts["autoAccept"], {"sync": False})
+        payload_variables = opts.get("payloadVariables") or []
+        if payload_variables:
+            self.setPayloadVariables(payload_variables, {"sync": False})
 
-    def setName(self, name: str):
-        if not isinstance(name, str) or len(name) == 0:
-            raise ValueError("Event name must be a non-empty string")
+    def _bind_payload_variable(self, variable, opts):
+        if variable in self._payload_var_unsubs:
+            return
+        self._payload_var_unsubs[variable] = variable.onChange(
+            lambda p_opts: self._notify_change(p_opts or opts)
+        )
+
+    def _clear_payload_variable_bindings(self):
+        for unsub in self._payload_var_unsubs.values():
+            unsub()
+        self._payload_var_unsubs.clear()
+
+    def setName(self, name, opts=None):
         self._name = name
+        self._notify_change(opts)
         return self
 
-    def setDescription(self, description: str):
-        if not isinstance(description, str):
-            raise ValueError("Event description must be a string")
+    def setDescription(self, description, opts=None):
         self._description = description
+        self._notify_change(opts)
         return self
 
-    def setAutoAccept(self, autoAccept: bool):
-        if not isinstance(autoAccept, bool):
-            raise ValueError("Event autoAccept must be a boolean")
+    def setAutoAccept(self, autoAccept, opts=None):
         self._autoAccept = autoAccept
+        self._notify_change(opts)
         return self
 
-    def setPayloadVariables(self, variables: list[EventPayloadVariable]):
-        if not isinstance(variables, list) or not all(isinstance(v, EventPayloadVariable) for v in variables):
-            raise TypeError("payload variables must be a list of EventPayloadVariable instances")
+    def setPayloadVariables(self, variables, opts=None):
+        self._clear_payload_variable_bindings()
         self._payload_variables = variables
+        for variable in variables:
+            if isinstance(variable, EventPayloadVariable):
+                self._bind_payload_variable(variable, opts)
+        self._notify_change(opts)
         return self
 
-    def addPayloadVariable(self, variable: EventPayloadVariable):
-        if not isinstance(variable, EventPayloadVariable):
-            raise TypeError("variable must be an EventPayloadVariable instance")
+    def addPayloadVariable(self, variable, opts=None):
+        if isinstance(variable, EventPayloadVariable):
+            self._bind_payload_variable(variable, opts)
         self._payload_variables.append(variable)
+        self._notify_change(opts)
         return self
 
     @property
@@ -52,16 +75,87 @@ class Event:
 
     def _bindClient(self, client):
         self._client = client
+        self._registered_emitters.add(None)
         return self
 
-    async def emit(self, payload: dict, targetListenerIds: list[str] = None, targetUserIds: list[str] = None):
+    def _register_emitter(self, client, opts):
+        emitter_id = opts.get("emitterId")
+        if not emitter_id:
+            raise ValueError(f'Event "{self._id}": subdevice emitterId is required')
+        self._client = client
+        self._registered_emitters.add(emitter_id)
+        return self
+
+    def _bindEmitter(self, client, opts):
+        return self._register_emitter(client, opts)
+
+    def _unregister_emitter(self, emitter_key):
+        self._registered_emitters.discard(emitter_key)
+        return self
+
+    @property
+    def emitterId(self):
+        if len(self._registered_emitters) != 1:
+            return None
+        return next(iter(self._registered_emitters))
+
+    @property
+    def registeredEmitterIds(self):
+        return [key for key in self._registered_emitters if key is not None]
+
+    def _resolve_emitter(self, emitter_spec):
+        resolved = None
+
+        if emitter_spec is not None:
+            if isinstance(emitter_spec, str):
+                resolved = emitter_spec
+            elif isinstance(emitter_spec, dict) and "emitterId" in emitter_spec:
+                resolved = emitter_spec["emitterId"]
+            else:
+                raise ValueError(
+                    f'Event "{self._id}": emitter must be a public emitterId string or a bound Subdevice'
+                )
+        elif len(self._registered_emitters) == 0:
+            raise RuntimeError(
+                f'Event "{self._id}" is not registered. Call registerEvents() or add it to a Subdevice on a connected hub.'
+            )
+        elif len(self._registered_emitters) == 1:
+            resolved = next(iter(self._registered_emitters))
+        else:
+            emitters = ", ".join(str(key) for key in self._registered_emitters)
+            raise RuntimeError(
+                f'Event "{self._id}" is registered on multiple emitters ({emitters}). Pass the emitter as the 4th argument to emit().'
+            )
+
+        if resolved not in self._registered_emitters:
+            raise RuntimeError(
+                f'Event "{self._id}": emitter "{resolved}" is not in the registered emitter list'
+            )
+
+        return resolved
+
+    async def emit(
+        self,
+        payload,
+        targetListenerIds=None,
+        targetUserIds=None,
+        emitterSpec=None,
+    ):
         if not self._client:
-            raise RuntimeError(f'Event "{self._id}" is not registered. Call registerEvents() first.')
-        return await self._client.emitEvent(self._id, payload, targetListenerIds, targetUserIds)
+            raise RuntimeError(
+                f'Event "{self._id}" is not registered. Call registerEvents() or add it to a Subdevice on a connected hub.'
+            )
+        resolved = self._resolve_emitter(emitterSpec)
+        emitter_id = None if resolved is None else resolved
+        return await self._client.emitEvent(
+            self._id,
+            payload,
+            targetListenerIds,
+            targetUserIds,
+            emitterId=emitter_id,
+        )
 
     def export(self) -> dict:
-        if not self._id:
-            raise ValueError("Event requires an id")
         if not self._name:
             raise ValueError("Event requires a name")
 

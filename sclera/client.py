@@ -5,18 +5,33 @@ import json
 import os
 import secrets
 import uuid
+import weakref
 
 import websockets
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
+from .resource_host import ResourceHost
+from .subdevice import Subdevice
+from .subdevice_id import build_subdevice_public_id
+from .sync_options import normalize_register_opts
 
-class ScleraClient:
-    def __init__(self, url="wss://apisclera.darye.dev/ws", configPath="./sclera-client.json"):
+SYNC_DEBOUNCE_MS = 50
+
+
+class ScleraClient(ResourceHost):
+    def __init__(
+        self,
+        url="wss://apisclera.darye.dev/ws",
+        configPath="./sclera-client.json",
+        actions=None,
+        events=None,
+        subdevices=None,
+    ):
+        super().__init__(actions=actions, events=events, subdevices=subdevices)
         self._url = url
         self._ws = None
-        self._actions = {}
         self._pending = {}
         self._config = {}
         self._configPath = configPath
@@ -27,11 +42,179 @@ class ScleraClient:
         self._emitter_channel_keys = {}
         self._channel_keys = {}
         self._event_callbacks = {}
+        self._session_active = False
+        self._hub_client_id = None
+        self._sync_timers = {}
+        self._subdevice_actions = {}
+        self._catalog_action_unsubs = weakref.WeakKeyDictionary()
+        self._catalog_event_unsubs = weakref.WeakKeyDictionary()
 
         if configPath:
             self._loadConfig()
+        self._bind_all_catalog_resources()
 
-    # Connection lifecycle
+    def addAction(self, action, opts=None):
+        super().addAction(action)
+        self._bind_catalog_action(action)
+        self.scheduleActionSync(opts)
+        return self
+
+    def removeAction(self, action_or_id, opts=None):
+        action_id = action_or_id if isinstance(action_or_id, str) else getattr(action_or_id, "id", None)
+        action = self.getAction(action_id) if action_id else None
+        super().removeAction(action_or_id)
+        if action:
+            self._unbind_catalog_action(action)
+        self.scheduleActionSync(opts)
+        return self
+
+    def addEvent(self, event, opts=None):
+        super().addEvent(event)
+        self._bind_catalog_event(event)
+        self.scheduleEventSync(opts)
+        return self
+
+    def removeEvent(self, event_or_id, opts=None):
+        event_id = event_or_id if isinstance(event_or_id, str) else getattr(event_or_id, "id", None)
+        event = self.getEvent(event_id) if event_id else None
+        super().removeEvent(event_or_id)
+        if event:
+            self._unbind_catalog_event(event)
+        self.scheduleEventSync(opts)
+        return self
+
+    def addSubdevice(self, subdevice, opts=None):
+        super().addSubdevice(subdevice)
+        self._bind_subdevice(subdevice)
+        self.scheduleSubdeviceSync(opts)
+        return self
+
+    def removeSubdevice(self, subdevice_or_external_id, opts=None):
+        key = (
+            subdevice_or_external_id
+            if isinstance(subdevice_or_external_id, str)
+            else getattr(subdevice_or_external_id, "externalId", None)
+        )
+        subdevice = self.getSubdevice(key) if key else None
+        if subdevice:
+            subdevice._unbind_host()
+        super().removeSubdevice(subdevice_or_external_id)
+        self.scheduleSubdeviceSync(opts)
+        return self
+
+    def _bind_catalog_action(self, action):
+        if action in self._catalog_action_unsubs:
+            return
+        self._catalog_action_unsubs[action] = action.onChange(
+            lambda opts: self.scheduleActionSync(opts)
+        )
+
+    def _unbind_catalog_action(self, action):
+        unsub = self._catalog_action_unsubs.pop(action, None)
+        if unsub:
+            unsub()
+
+    def _bind_catalog_event(self, event):
+        if event in self._catalog_event_unsubs:
+            return
+        self._catalog_event_unsubs[event] = event.onChange(
+            lambda opts: self.scheduleEventSync(opts)
+        )
+
+    def _unbind_catalog_event(self, event):
+        unsub = self._catalog_event_unsubs.pop(event, None)
+        if unsub:
+            unsub()
+
+    def _bind_subdevice(self, subdevice):
+        subdevice._bind_host(
+            {
+                "client": self,
+                "scheduleSubdeviceSync": lambda o: self.scheduleSubdeviceSync(o),
+                "rekeySubdevice": lambda old_key, sd: self._catalog().rekeySubdevice(old_key, sd),
+                "getPublicId": lambda: (
+                    build_subdevice_public_id(parent_id, subdevice.externalId)
+                    if (parent_id := (self._hub_client_id or self._config.get("deviceId")))
+                    else None
+                ),
+            }
+        )
+        subdevice._refresh_event_bindings()
+
+    def _emitter_channel_key(self, emitter_id, event_id):
+        return f"{emitter_id}:{event_id}" if emitter_id else event_id
+
+    async def _ensure_hub_client_id(self):
+        if self._hub_client_id:
+            return self._hub_client_id
+        user = await self.getUser()
+        self._hub_client_id = (user or {}).get("clientId") or self._config.get("deviceId")
+        return self._hub_client_id
+
+    def _prepare_subdevice_event_keys(self, subdevices):
+        parent_id = self._hub_client_id
+        if not parent_id:
+            return
+        for subdevice in subdevices:
+            emitter_id = build_subdevice_public_id(parent_id, subdevice.externalId)
+            for event in subdevice.getEventsArray():
+                key = self._emitter_channel_key(emitter_id, event.id)
+                if key not in self._emitter_channel_keys:
+                    self._emitter_channel_keys[key] = secrets.token_bytes(32)
+
+    def rekeySubdevice(self, old_external_id, subdevice):
+        self._catalog().rekeySubdevice(old_external_id, subdevice)
+
+    def _bind_all_catalog_resources(self):
+        for action in self.getActions():
+            self._bind_catalog_action(action)
+        for event in self.getEvents():
+            self._bind_catalog_event(event)
+        for subdevice in self.getSubdevices():
+            self._bind_subdevice(subdevice)
+
+    def scheduleActionSync(self, opts=None):
+        self._schedule_resource_sync("actions", opts)
+
+    def scheduleEventSync(self, opts=None):
+        self._schedule_resource_sync("events", opts)
+
+    def scheduleSubdeviceSync(self, opts=None):
+        self._schedule_resource_sync("subdevices", opts)
+
+    def _schedule_resource_sync(self, resource, opts=None):
+        sync_opts = normalize_register_opts(opts)
+        if not sync_opts["sync"] or not self._session_active or not self._ws:
+            return
+
+        pending = self._sync_timers.get(resource)
+        if pending:
+            pending["task"].cancel()
+            pending["replace"] = pending["replace"] or sync_opts["replace"]
+        else:
+            pending = {"replace": sync_opts["replace"]}
+            self._sync_timers[resource] = pending
+
+        async def flush():
+            try:
+                await asyncio.sleep(SYNC_DEBOUNCE_MS / 1000)
+                self._sync_timers.pop(resource, None)
+                await self._flush_resource_sync(resource, {"replace": pending["replace"]})
+            except asyncio.CancelledError:
+                return
+            except Exception as err:
+                self._emit("syncError", {"resource": resource, "error": err})
+
+        pending["task"] = asyncio.create_task(flush())
+
+    async def _flush_resource_sync(self, resource, opts):
+        replace = opts["replace"]
+        if resource == "actions":
+            await self.registerActions(None, {"replace": replace, "sync": True})
+        elif resource == "events":
+            await self.registerEvents(None, {"replace": replace, "sync": True})
+        elif resource == "subdevices":
+            await self.registerSubdevices(None, {"replace": replace, "sync": True})
 
     async def connect(self):
         self._ecdh_private = ec.generate_private_key(ec.SECP256R1())
@@ -41,12 +224,14 @@ class ScleraClient:
         self._emit("connected")
 
     async def close(self):
+        self._session_active = False
+        for pending in self._sync_timers.values():
+            pending["task"].cancel()
+        self._sync_timers.clear()
         if self._listen_task:
             self._listen_task.cancel()
         if self._ws:
             await self._ws.close()
-
-    # Auth
 
     async def login(self, clientSecret=None, accessToken=None, clientId=None):
         if not clientSecret and not accessToken:
@@ -60,29 +245,51 @@ class ScleraClient:
             data = {"clientSecret": clientSecret}
         else:
             data = {"accessToken": accessToken}
-            
+
         response = await self.sendAndWaitForResponse("login", data)
 
         if response and response.get("loggedIn"):
+            self._session_active = True
+            await self._ensure_hub_client_id()
+            for subdevice in self.getSubdevices():
+                self._bind_subdevice(subdevice)
             self._emit("loggedIn", response)
+            await self._sync_registered_resources()
             return response
         raise RuntimeError(response.get("message", "Login failed") if response else "Login failed")
 
-    # Pairing
+    async def _sync_registered_resources(self):
+        if self.getActions():
+            await self.registerActions(None, {"replace": True, "sync": True})
+        if self.getEvents():
+            await self.registerEvents(None, {"replace": True, "sync": True})
+        if self.getSubdevices():
+            await self.registerSubdevices(None, {"replace": True, "sync": True})
 
-    async def pair(self, deviceName="Sclera Client", deviceType="desktop", requestedPermissions=None):
+    async def pair(
+        self,
+        deviceName="Sclera Client",
+        deviceType="desktop",
+        requestedPermissions=None,
+    ):
         if requestedPermissions is None:
             requestedPermissions = []
-            
+
         secret = secrets.token_hex(32)
         hash_hex = hashlib.sha256(secret.encode()).hexdigest()
 
-        link = await self.sendAndWaitForResponse("link", {
+        link_payload = {
             "deviceName": deviceName,
             "deviceType": deviceType,
             "verificationHash": hash_hex,
             "requestedPermissions": requestedPermissions,
-        })
+        }
+
+        subdevices = self.getSubdevices()
+        if subdevices:
+            link_payload["proposedSubdevices"] = [sd.toProposed() for sd in subdevices]
+
+        link = await self.sendAndWaitForResponse("link", link_payload)
 
         device_id = link["deviceId"]
         user_code = link["userCode"]
@@ -90,10 +297,10 @@ class ScleraClient:
 
         while True:
             await asyncio.sleep(3)
-            status = await self.sendAndWaitForResponse("link/status", {
-                "deviceId": device_id,
-                "verificationSecret": secret,
-            })
+            status = await self.sendAndWaitForResponse(
+                "link/status",
+                {"deviceId": device_id, "verificationSecret": secret},
+            )
             if status.get("status") == "PAIRED":
                 self._config["clientSecret"] = status["clientSecret"]
                 self._config["deviceId"] = device_id
@@ -102,20 +309,36 @@ class ScleraClient:
                 self._emit("paired", status)
                 return status
 
-    # Actions
+    async def registerActions(self, actions=None, opts=None):
+        sync_opts = normalize_register_opts(opts)
+        if actions:
+            for action in actions:
+                super().addAction(action)
+                self._bind_catalog_action(action)
+        action_list = self.getActions()
+        if not sync_opts["sync"]:
+            return {
+                "ok": True,
+                "localOnly": True,
+                "actions": [action.export() for action in action_list],
+            }
+        return await self.sendAndWaitForResponse(
+            "actions/setList",
+            {
+                "actions": [action.export() for action in action_list],
+                "replace": sync_opts["replace"],
+            },
+        )
 
-    def registerActions(self, actions):
-        for action in actions:
-            self._actions[action.id] = action
-        self._send("actions/setList", {"actions": [a.export() for a in actions]})
-
-    async def getActions(self):
+    async def getActionsRemote(self):
         return await self.sendAndWaitForResponse("actions/getList", {})
 
     async def execAction(self, actionId, parameters=None, timeout=10000):
-        return await self.sendAndWaitForResponse("actions/exec", {
-            "actions": [{"action": actionId, "parameters": parameters or {}, "timeout": timeout}],
-        }, timeout)
+        return await self.sendAndWaitForResponse(
+            "actions/exec",
+            {"actions": [{"action": actionId, "parameters": parameters or {}, "timeout": timeout}]},
+            timeout,
+        )
 
     async def getUser(self):
         return await self.sendAndWaitForResponse("users/me", {})
@@ -126,17 +349,35 @@ class ScleraClient:
             return user.get("clientPermissions") or user.get("oauthScopes") or []
         return []
 
-    # Event system - Emitter
+    async def registerSubdevices(self, subdevices=None, opts=None):
+        sync_opts = normalize_register_opts(opts)
+        if subdevices:
+            for subdevice in subdevices:
+                super().addSubdevice(subdevice)
+                self._bind_subdevice(subdevice)
+        subdevice_list = self.getSubdevices()
+        for subdevice in subdevice_list:
+            if not isinstance(subdevice, Subdevice):
+                raise TypeError("All subdevices must be Subdevice instances")
 
-    async def registerEvents(self, events):
-        for event in events:
-            if event.id not in self._emitter_channel_keys:
-                self._emitter_channel_keys[event.id] = secrets.token_bytes(32)
-            event._bindClient(self)
+        await self._ensure_hub_client_id()
+        self._catalog().applySubdeviceActions(self._subdevice_actions)
+        self._prepare_subdevice_event_keys(subdevice_list)
+        for subdevice in subdevice_list:
+            subdevice._refresh_event_bindings()
 
-        response = await self.sendAndWaitForResponse("events/setList", {
-            "events": [e.export() for e in events],
-        })
+        if not sync_opts["sync"]:
+            return {"ok": True, "localOnly": True, "count": len(subdevice_list)}
+        if not subdevice_list:
+            return {"ok": True, "localOnly": True, "count": 0}
+
+        response = await self.sendAndWaitForResponse(
+            "subdevices/setList",
+            {
+                "subdevices": [subdevice.export() for subdevice in subdevice_list],
+                "replace": sync_opts["replace"],
+            },
+        )
 
         listeners = response.get("listeners", []) if isinstance(response, dict) else []
         for listener in listeners:
@@ -145,12 +386,60 @@ class ScleraClient:
                 listener.get("listenerPubKey"),
                 listener.get("eventId"),
                 listener.get("subscriptionId"),
+                listener.get("emitterId"),
             )
+        return response
 
-    async def emitEvent(self, eventId, payload, targetListenerIds=None, targetUserIds=None):
-        channel_key = self._emitter_channel_keys.get(eventId)
+    async def registerEvents(self, events=None, opts=None):
+        sync_opts = normalize_register_opts(opts)
+        if events:
+            for event in events:
+                super().addEvent(event)
+                self._bind_catalog_event(event)
+        event_list = self.getEvents()
+
+        for event in event_list:
+            key = self._emitter_channel_key(None, event.id)
+            if key not in self._emitter_channel_keys:
+                self._emitter_channel_keys[key] = secrets.token_bytes(32)
+            event._bindClient(self)
+
+        if not sync_opts["sync"]:
+            return {"ok": True, "localOnly": True, "listeners": []}
+
+        response = await self.sendAndWaitForResponse(
+            "events/setList",
+            {
+                "events": [event.export() for event in event_list],
+                "replace": sync_opts["replace"],
+            },
+        )
+
+        listeners = response.get("listeners", []) if isinstance(response, dict) else []
+        for listener in listeners:
+            await self._send_auth_grant(
+                listener.get("listenerClientId"),
+                listener.get("listenerPubKey"),
+                listener.get("eventId"),
+                listener.get("subscriptionId"),
+                listener.get("emitterId"),
+            )
+        return response
+
+    async def emitEvent(
+        self,
+        eventId,
+        payload,
+        targetListenerIds=None,
+        targetUserIds=None,
+        emitterId=None,
+    ):
+        key = self._emitter_channel_key(emitterId, eventId)
+        channel_key = self._emitter_channel_keys.get(key)
         if not channel_key:
-            raise ValueError(f'Event "{eventId}" not registered. Call registerEvents() first.')
+            raise ValueError(
+                f'Event "{eventId}" is not registered. Call registerEvents() or registerSubdevices() first.'
+            )
 
         iv = secrets.token_bytes(12)
         aesgcm = AESGCM(channel_key)
@@ -158,16 +447,18 @@ class ScleraClient:
         encrypted = aesgcm.encrypt(iv, plaintext, None)
         ciphertext, auth_tag = encrypted[:-16], encrypted[-16:]
 
-        return await self.sendAndWaitForResponse("events/emit", {
+        emit_payload = {
             "eventId": eventId,
             "encryptedPayload": base64.b64encode(ciphertext).decode("ascii"),
             "iv": base64.b64encode(iv).decode("ascii"),
             "authTag": base64.b64encode(auth_tag).decode("ascii"),
             "targetListenerIds": targetListenerIds,
             "targetUserIds": targetUserIds,
-        })
+        }
+        if emitterId:
+            emit_payload["emitterId"] = emitterId
 
-    # Event system - Listener
+        return await self.sendAndWaitForResponse("events/emit", emit_payload)
 
     async def subscribeToEvent(self, emitterId, eventId, handler):
         if not self._ecdh_private:
@@ -176,21 +467,22 @@ class ScleraClient:
             Encoding.X962, PublicFormat.UncompressedPoint
         )
         self._event_callbacks[f"{emitterId}:{eventId}"] = handler
-        return await self.sendAndWaitForResponse("events/subscribe", {
-            "emitterId": emitterId,
-            "eventId": eventId,
-            "listenerPubKey": base64.b64encode(listener_pub).decode("ascii"),
-        })
+        return await self.sendAndWaitForResponse(
+            "events/subscribe",
+            {
+                "emitterId": emitterId,
+                "eventId": eventId,
+                "listenerPubKey": base64.b64encode(listener_pub).decode("ascii"),
+            },
+        )
 
     async def unsubscribeFromEvent(self, emitterId, eventId):
         self._channel_keys.pop(f"{emitterId}:{eventId}", None)
         self._event_callbacks.pop(f"{emitterId}:{eventId}", None)
-        return await self.sendAndWaitForResponse("events/unsubscribe", {
-            "emitterId": emitterId,
-            "eventId": eventId,
-        })
-
-    # Event system - Authorizer
+        return await self.sendAndWaitForResponse(
+            "events/unsubscribe",
+            {"emitterId": emitterId, "eventId": eventId},
+        )
 
     async def getPendingRequests(self):
         return await self.sendAndWaitForResponse("events/getPendingRequests", {})
@@ -202,19 +494,20 @@ class ScleraClient:
         return await self.sendAndWaitForResponse("events/reject", {"subscriptionId": subscriptionId})
 
     async def revokeSubscription(self, listenerClientId, eventId, emitterId):
-        return await self.sendAndWaitForResponse("events/revokeSubscription", {
-            "listenerClientId": listenerClientId,
-            "eventId": eventId,
-            "emitterId": emitterId,
-        })
+        return await self.sendAndWaitForResponse(
+            "events/revokeSubscription",
+            {
+                "listenerClientId": listenerClientId,
+                "eventId": eventId,
+                "emitterId": emitterId,
+            },
+        )
 
     async def getEventList(self):
         return await self.sendAndWaitForResponse("events/getList", {})
 
     async def getSubscriptions(self):
         return await self.sendAndWaitForResponse("events/getSubscriptions", {})
-
-    # Messaging
 
     def _send(self, type, data=None):
         msg = {"type": type}
@@ -239,8 +532,6 @@ class ScleraClient:
             self._pending.pop(message_id, None)
             raise TimeoutError(f'Timeout waiting for response to "{type}"')
 
-    # Events
-
     def on(self, event, handler):
         self._event_handlers.setdefault(event, []).append(handler)
         return self
@@ -248,8 +539,6 @@ class ScleraClient:
     def _emit(self, event, *args):
         for handler in self._event_handlers.get(event, []):
             handler(*args)
-
-    # Internal message router
 
     async def _listenLoop(self):
         try:
@@ -294,13 +583,25 @@ class ScleraClient:
                 else:
                     self._emit("message", msg)
         except websockets.ConnectionClosed:
+            self._session_active = False
+            for pending in self._sync_timers.values():
+                pending["task"].cancel()
+            self._sync_timers.clear()
             self._emit("disconnected")
 
-    async def _send_auth_grant(self, listener_client_id, listener_pub_key, event_id, subscription_id=None):
+    async def _send_auth_grant(
+        self,
+        listener_client_id,
+        listener_pub_key,
+        event_id,
+        subscription_id=None,
+        emitter_id=None,
+    ):
         if not listener_client_id or not listener_pub_key or not event_id:
             return
 
-        channel_key = self._emitter_channel_keys.get(event_id)
+        key = self._emitter_channel_key(emitter_id, event_id)
+        channel_key = self._emitter_channel_keys.get(key)
         if not channel_key:
             return
 
@@ -316,7 +617,7 @@ class ScleraClient:
         encrypted = aesgcm.encrypt(iv, channel_key, None)
         ciphertext, auth_tag = encrypted[:-16], encrypted[-16:]
 
-        await self.sendAndWaitForResponse("events/authGrant", {
+        payload = {
             "targetListenerClientId": listener_client_id,
             "subscriptionId": subscription_id,
             "eventId": event_id,
@@ -326,7 +627,11 @@ class ScleraClient:
             "emitterPubKey": base64.b64encode(
                 ephemeral.public_key().public_bytes(Encoding.X962, PublicFormat.UncompressedPoint)
             ).decode("ascii"),
-        })
+        }
+        if emitter_id:
+            payload["emitterId"] = emitter_id
+
+        await self.sendAndWaitForResponse("events/authGrant", payload)
 
     async def _handle_sub_granted(self, data):
         await self._send_auth_grant(
@@ -334,6 +639,7 @@ class ScleraClient:
             data.get("listenerPubKey"),
             data.get("eventId"),
             data.get("subscriptionId"),
+            data.get("emitterId"),
         )
 
     def _handle_auth_grant(self, data):
@@ -380,27 +686,56 @@ class ScleraClient:
         except Exception:
             pass
 
+    def _build_exec_context(self, data):
+        external_id = data.get("externalId")
+        subdevice_id = data.get("subdeviceId")
+        subdevice = self.getSubdevice(external_id) if external_id else None
+        target_id = subdevice_id
+        if not target_id and external_id:
+            parent_id = self._hub_client_id or self._config.get("deviceId")
+            if parent_id:
+                target_id = build_subdevice_public_id(parent_id, external_id)
+        return {
+            "externalId": external_id,
+            "targetId": target_id,
+            "subdeviceId": target_id,
+            "subdevice": subdevice,
+        }
+
     async def _handlePlsExec(self, data, message_id):
         action_name = data.get("actionName")
         parameters = data.get("parameters", {})
         caller = data.get("caller")
-        action = self._actions.get(action_name)
+        external_id = data.get("externalId")
+        subdevice_id = data.get("subdeviceId")
+
+        action = self.getAction(action_name)
+        if not action and external_id:
+            action = self._subdevice_actions.get(external_id, {}).get(action_name)
 
         try:
             if not action:
-                raise RuntimeError(f"Unknown action: {action_name}")
-            result = await action.exec(parameters, caller)
-            await self._ws.send(json.dumps({
-                "type": "actions/plsExec", "data": result, "messageId": message_id,
-            }))
-        except Exception as e:
-            await self._ws.send(json.dumps({
-                "type": "actions/plsExec",
-                "error": {"message": str(e)},
-                "messageId": message_id,
-            }))
-
-    # Config persistence
+                raise RuntimeError(
+                    f"Unknown action: {action_name}{f' for {external_id}' if external_id else ''}"
+                )
+            result = await action.exec(
+                parameters,
+                caller,
+                self._build_exec_context({"externalId": external_id, "subdeviceId": subdevice_id}),
+            )
+            await self._ws.send(
+                json.dumps({"type": "actions/plsExec", "data": result, "messageId": message_id})
+            )
+        except Exception as exc:
+            await self._ws.send(
+                json.dumps(
+                    {
+                        "type": "actions/plsExec",
+                        "error": {"message": str(exc)},
+                        "messageId": message_id,
+                    }
+                )
+            )
 
     def _loadConfig(self):
         try:
@@ -414,6 +749,5 @@ class ScleraClient:
         if not self._configPath:
             return
         os.makedirs(os.path.dirname(self._configPath) or ".", exist_ok=True)
-        os.path.abspath(self._configPath)
         with open(self._configPath, "w") as f:
             json.dump(self._config, f, indent=2)

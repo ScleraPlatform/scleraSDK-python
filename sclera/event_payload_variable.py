@@ -1,68 +1,60 @@
+from .mutable_resource import MutableResource
+from .resource_id import parse_resource_ctor_arg, require_resource_id
+
 VALID_TYPES = ("string", "number", "boolean", "object", "array")
 
 
-class EventPayloadVariable:
-    def __init__(self):
-        self._id = None
+class EventPayloadVariable(MutableResource):
+    def __init__(self, arg=None):
+        super().__init__()
+        opts = parse_resource_ctor_arg(arg)
+        self._id = require_resource_id(opts.get("id"), "EventPayloadVariable")
         self._name = None
         self._description = None
         self._type = "string"
-        self._required = False
         self._default_value = None
         self._has_default = False
 
-    def setId(self, id: str):
-        if not isinstance(id, str) or len(id) == 0:
-            raise ValueError("EventPayloadVariable id must be a non-empty string")
-        self._id = id
-        return self
-
-    def setName(self, name: str):
-        if not isinstance(name, str) or len(name) == 0:
-            raise ValueError("EventPayloadVariable name must be a non-empty string")
-        self._name = name
-        return self
-
-    def setDescription(self, description: str):
-        if not isinstance(description, str):
-            raise ValueError("EventPayloadVariable description must be a string")
-        self._description = description
-        return self
-
-    def setType(self, type: str):
-        if type not in VALID_TYPES:
-            raise ValueError(f"EventPayloadVariable type must be one of: {', '.join(VALID_TYPES)}")
-        self._type = type
-        return self
-
-    def setRequired(self, required: bool):
-        if not isinstance(required, bool):
-            raise ValueError("EventPayloadVariable required must be a boolean")
-        self._required = required
-        return self
-
-    def setDefaultValue(self, value):
-        self._default_value = value
-        self._has_default = True
-        return self
+        if opts.get("name"):
+            self.setName(opts["name"], {"sync": False})
+        if opts.get("description") is not None:
+            self.setDescription(opts["description"], {"sync": False})
+        if opts.get("type"):
+            self.setType(opts["type"], {"sync": False})
+        if opts.get("defaultValue") is not None:
+            self.setDefaultValue(opts["defaultValue"], {"sync": False})
 
     @property
     def id(self):
         return self._id
 
+    def setName(self, name, opts=None):
+        self._name = name
+        self._notify_change(opts)
+        return self
+
+    def setDescription(self, description, opts=None):
+        self._description = description
+        self._notify_change(opts)
+        return self
+
+    def setType(self, type, opts=None):
+        if type not in VALID_TYPES:
+            raise ValueError(f"EventPayloadVariable type must be one of: {', '.join(VALID_TYPES)}")
+        self._type = type
+        self._notify_change(opts)
+        return self
+
+    def setDefaultValue(self, value, opts=None):
+        self._default_value = value
+        self._has_default = True
+        self._notify_change(opts)
+        return self
+
     def export(self) -> dict:
-        if not self._id:
-            raise ValueError("EventPayloadVariable requires an id")
-        if not self._name:
-            raise ValueError("EventPayloadVariable requires a name")
+        obj = {"name": self._name, "type": self._type}
 
-        obj = {
-            "name": self._name,
-            "type": self._type,
-            "required": self._required,
-        }
-
-        if self._description is not None:
+        if self._description:
             obj["description"] = self._description
         if self._has_default:
             obj["default"] = self._default_value
