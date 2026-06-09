@@ -230,8 +230,15 @@ class ScleraClient(ResourceHost):
         self._sync_timers.clear()
         if self._listen_task:
             self._listen_task.cancel()
+            try:
+                await self._listen_task
+            except asyncio.CancelledError:
+                pass
+            self._listen_task = None
         if self._ws:
             await self._ws.close()
+            self._ws = None
+        self._emit("disconnected")
 
     async def login(self, clientSecret=None, accessToken=None, clientId=None):
         if not clientSecret and not accessToken:
@@ -509,11 +516,10 @@ class ScleraClient(ResourceHost):
     async def getSubscriptions(self):
         return await self.sendAndWaitForResponse("events/getSubscriptions", {})
 
-    def _send(self, type, data=None):
-        msg = {"type": type}
-        if data is not None:
-            msg["data"] = data
-        asyncio.ensure_future(self._ws.send(json.dumps(msg)))
+    async def send(self, type, data=None):
+        if not self._ws:
+            raise RuntimeError("Not connected. Call connect() first.")
+        await self._ws.send(json.dumps({"type": type, "data": data if data is not None else {}}))
 
     async def sendAndWaitForResponse(self, type, data=None, timeout=10):
         message_id = "c_" + uuid.uuid4().hex
