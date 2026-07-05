@@ -2,10 +2,27 @@ import asyncio
 import inspect
 
 from .action_parameter import ActionParameter
+from .action_output import ActionOutput
 from .mutable_resource import MutableResource
 from .resource_id import parse_resource_ctor_arg, require_resource_id
+from .color import normalize_optional_color
 
-VALID_OUTPUT_TYPES = ("string", "number", "boolean", "object", "array")
+
+def normalize_exec_result(raw, outputs, action_id):
+    if not outputs:
+        return raw
+
+    if len(outputs) == 1:
+        output_id = outputs[0].id
+        if isinstance(raw, dict) and output_id in raw:
+            return raw
+        return {output_id: raw}
+
+    if not isinstance(raw, dict):
+        raise ValueError(
+            f'Action "{action_id}" with multiple outputs must return a dict keyed by output id'
+        )
+    return raw
 
 
 class Action(MutableResource):
@@ -15,21 +32,25 @@ class Action(MutableResource):
         self._id = require_resource_id(opts.get("id"), "Action")
         self._name = None
         self._description = None
+        self._color = None
         self._parameters = []
-        self._output = None
+        self._outputs = []
         self._exec = None
         self._parameter_unsubs = {}
+        self._output_unsubs = {}
 
         if opts.get("name"):
             self.setName(opts["name"], {"sync": False})
         if opts.get("description") is not None:
             self.setDescription(opts["description"], {"sync": False})
-        if opts.get("output") is not None:
-            self.setOutput(opts["output"], {"sync": False})
+        if opts.get("color") is not None:
+            self.setColor(opts["color"], {"sync": False})
         if opts.get("exec"):
             self.setExec(opts["exec"])
         for parameter in opts.get("parameters") or []:
             self.addParameter(parameter, {"sync": False})
+        for output in opts.get("outputs") or []:
+            self.addOutput(output, {"sync": False})
 
     @property
     def id(self):
@@ -47,6 +68,18 @@ class Action(MutableResource):
         if unsub:
             unsub()
 
+    def _bind_output(self, output, opts):
+        if output in self._output_unsubs:
+            return
+        self._output_unsubs[output] = output.onChange(
+            lambda p_opts: self._notify_change(p_opts or opts)
+        )
+
+    def _unbind_output(self, output):
+        unsub = self._output_unsubs.pop(output, None)
+        if unsub:
+            unsub()
+
     def setName(self, name, opts=None):
         if not isinstance(name, str) or len(name) == 0:
             raise ValueError("Action name must be a non-empty string")
@@ -58,6 +91,11 @@ class Action(MutableResource):
         if not isinstance(description, str):
             raise ValueError("Action description must be a string")
         self._description = description
+        self._notify_change(opts)
+        return self
+
+    def setColor(self, color, opts=None):
+        self._color = normalize_optional_color(color)
         self._notify_change(opts)
         return self
 
@@ -83,12 +121,25 @@ class Action(MutableResource):
         self._notify_change(opts)
         return self
 
-    def setOutput(self, output, opts=None):
-        if not isinstance(output, dict) or "type" not in output:
-            raise ValueError("output must be a dict with at least a 'type' key")
-        if output["type"] not in VALID_OUTPUT_TYPES:
-            raise ValueError(f"output type must be one of: {', '.join(VALID_OUTPUT_TYPES)}")
-        self._output = dict(output)
+    def addOutput(self, output, opts=None):
+        if not isinstance(output, ActionOutput):
+            raise TypeError("output must be an ActionOutput instance")
+        self._bind_output(output, opts)
+        self._outputs.append(output)
+        self._notify_change(opts)
+        return self
+
+    def setOutputs(self, outputs, opts=None):
+        if not isinstance(outputs, list) or not all(
+            isinstance(o, ActionOutput) for o in outputs
+        ):
+            raise TypeError("outputs must be a list of ActionOutput instances")
+        for unsub in self._output_unsubs.values():
+            unsub()
+        self._output_unsubs.clear()
+        for output in outputs:
+            self._bind_output(output, opts)
+        self._outputs = outputs
         self._notify_change(opts)
         return self
 
@@ -166,18 +217,18 @@ class Action(MutableResource):
         elif "context" in sig.parameters:
             result = self._exec(params or {}, caller=caller, context=context)
             if asyncio.iscoroutine(result):
-                return await result
-            return result
+                result = await result
+            return normalize_exec_result(result, self._outputs, self._id)
         elif "caller" in sig.parameters:
             result = self._exec(params or {}, caller=caller)
             if asyncio.iscoroutine(result):
-                return await result
-            return result
+                result = await result
+            return normalize_exec_result(result, self._outputs, self._id)
 
         result = self._exec(*call_args)
         if asyncio.iscoroutine(result):
-            return await result
-        return result
+            result = await result
+        return normalize_exec_result(result, self._outputs, self._id)
 
     def export(self) -> dict:
         if not self._name:
@@ -187,9 +238,11 @@ class Action(MutableResource):
 
         if self._description is not None:
             obj["description"] = self._description
+        if self._color is not None:
+            obj["color"] = self._color
         if self._parameters:
             obj["parameters"] = [p.export() for p in self._parameters]
-        if self._output:
-            obj["output"] = self._output
+        if self._outputs:
+            obj["outputs"] = [o.export() for o in self._outputs]
 
         return obj

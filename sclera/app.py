@@ -12,6 +12,7 @@ from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 from .resource_host import ResourceHost
 from .subdevice import Subdevice
+from .color import normalize_optional_color
 
 
 class WebhookSignatureError(Exception):
@@ -26,6 +27,8 @@ class App(ResourceHost):
         scleraUrl="https://apisclera.darye.dev",
         apiBasePath="",
         webhookSigningSecret=None,
+        isHub=False,
+        color=None,
         actions=None,
         events=None,
         subdevices=None,
@@ -38,6 +41,8 @@ class App(ResourceHost):
         trimmed = raw_api.rstrip("/")
         self._apiBasePath = "" if trimmed == "" else (trimmed if trimmed.startswith("/") else f"/{trimmed}")
         self._webhookSigningSecret = webhookSigningSecret
+        self._isHub = bool(isHub)
+        self._color = None
         self._subdevice_actions = {}
         self._event_handlers = {}
 
@@ -45,6 +50,28 @@ class App(ResourceHost):
         self._emitter_channel_keys = {}
         self._channel_keys = {}
         self._event_callbacks = {}
+
+        if color is not None:
+            self.setColor(color)
+
+    def setColor(self, color):
+        self._color = normalize_optional_color(color)
+        return self
+
+    async def registerConnectionProfile(self):
+        if self._color is None:
+            return {"success": True, "color": None}
+        async with httpx.AsyncClient() as client:
+            response = await client.put(
+                self._rest(f"/oauth/apps/{self._clientId}/profile"),
+                headers={
+                    "Authorization": self._basic_auth(),
+                    "Content-Type": "application/json",
+                },
+                json={"color": self._color},
+            )
+            response.raise_for_status()
+            return response.json()
 
     def _rest(self, path):
         normalized = path if path.startswith("/") else f"/{path}"
@@ -69,7 +96,10 @@ class App(ResourceHost):
                 },
             )
             response.raise_for_status()
-            return response.json()
+            result = response.json()
+        if self._color is not None:
+            await self.registerConnectionProfile()
+        return result
 
     async def fetchRegisteredActions(self):
         async with httpx.AsyncClient() as client:
@@ -107,7 +137,10 @@ class App(ResourceHost):
                 },
             )
             response.raise_for_status()
-            return response.json()
+            result = response.json()
+        if self._color is not None:
+            await self.registerConnectionProfile()
+        return result
 
     async def execAction(self, actionId, parameters, timeout=10000, access_token=None):
         if not access_token:

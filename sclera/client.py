@@ -16,6 +16,7 @@ from .resource_host import ResourceHost
 from .subdevice import Subdevice
 from .subdevice_id import build_subdevice_public_id
 from .sync_options import normalize_register_opts
+from .color import normalize_optional_color
 
 SYNC_DEBOUNCE_MS = 50
 
@@ -25,6 +26,7 @@ class ScleraClient(ResourceHost):
         self,
         url="wss://apisclera.darye.dev/ws",
         configPath="./sclera-client.json",
+        color=None,
         actions=None,
         events=None,
         subdevices=None,
@@ -35,6 +37,7 @@ class ScleraClient(ResourceHost):
         self._pending = {}
         self._config = {}
         self._configPath = configPath
+        self._color = None
         self._event_handlers = {}
         self._listen_task = None
 
@@ -51,7 +54,17 @@ class ScleraClient(ResourceHost):
 
         if configPath:
             self._loadConfig()
+        if color is not None:
+            self.setColor(color)
         self._bind_all_catalog_resources()
+
+    def setColor(self, color):
+        self._color = normalize_optional_color(color)
+        self.scheduleConnectionProfileSync()
+        return self
+
+    def scheduleConnectionProfileSync(self, opts=None):
+        self._schedule_resource_sync("connectionProfile", opts)
 
     def addAction(self, action, opts=None):
         super().addAction(action)
@@ -215,6 +228,19 @@ class ScleraClient(ResourceHost):
             await self.registerEvents(None, {"replace": replace, "sync": True})
         elif resource == "subdevices":
             await self.registerSubdevices(None, {"replace": replace, "sync": True})
+        elif resource == "connectionProfile":
+            await self.registerConnectionProfile({"sync": True})
+
+    async def registerConnectionProfile(self, opts=None):
+        sync_opts = normalize_register_opts(opts)
+        if self._color is None:
+            return {"ok": True, "localOnly": True, "color": None}
+        if not sync_opts["sync"]:
+            return {"ok": True, "localOnly": True, "color": self._color}
+        return await self.sendAndWaitForResponse(
+            "connection/setProfile",
+            {"color": self._color},
+        )
 
     async def connect(self):
         self._ecdh_private = ec.generate_private_key(ec.SECP256R1())
@@ -272,6 +298,8 @@ class ScleraClient(ResourceHost):
             await self.registerEvents(None, {"replace": True, "sync": True})
         if self.getSubdevices():
             await self.registerSubdevices(None, {"replace": True, "sync": True})
+        if self._color is not None:
+            await self.registerConnectionProfile({"sync": True})
 
     async def pair(
         self,

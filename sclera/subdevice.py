@@ -4,6 +4,7 @@ import secrets
 from .action import Action
 from .event import Event
 from .mutable_resource import MutableResource
+from .color import normalize_optional_color
 
 EXTERNAL_ID_RE = re.compile(r"^[a-zA-Z0-9._-]{1,128}$")
 
@@ -14,6 +15,7 @@ class Subdevice(MutableResource):
         externalId=None,
         name=None,
         deviceType=None,
+        color=None,
         connected=True,
         metadata=None,
         actions=None,
@@ -23,6 +25,7 @@ class Subdevice(MutableResource):
         self._external_id = None
         self._name = None
         self._device_type = deviceType
+        self._color = None
         self._metadata = metadata
         self._connected = bool(connected) if connected is not None else True
         self._actions = {}
@@ -37,6 +40,8 @@ class Subdevice(MutableResource):
             self._name = name
         if externalId:
             self.setExternalId(externalId, {"sync": False})
+        if color is not None:
+            self.setColor(color, {"sync": False})
         for action in actions or []:
             self.addAction(action, {"sync": False})
         for event in events or []:
@@ -144,6 +149,11 @@ class Subdevice(MutableResource):
 
     def setDeviceType(self, deviceType, opts=None):
         self._device_type = deviceType
+        self._notify_change(opts)
+        return self
+
+    def setColor(self, color, opts=None):
+        self._color = normalize_optional_color(color)
         self._notify_change(opts)
         return self
 
@@ -256,6 +266,8 @@ class Subdevice(MutableResource):
         }
         if self._device_type:
             result["deviceType"] = self._device_type
+        if self._color is not None:
+            result["color"] = self._color
         if self._metadata is not None:
             result["metadata"] = self._metadata
         result["actions"] = [action.export() for action in self.getActionsArray()]
