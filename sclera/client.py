@@ -468,6 +468,7 @@ class ScleraClient(ResourceHost):
         targetListenerIds=None,
         targetUserIds=None,
         emitterId=None,
+        waitForResponse=True,
     ):
         key = self._emitter_channel_key(emitterId, eventId)
         channel_key = self._emitter_channel_keys.get(key)
@@ -493,7 +494,9 @@ class ScleraClient(ResourceHost):
         if emitterId:
             emit_payload["emitterId"] = emitterId
 
-        return await self.sendAndWaitForResponse("events/emit", emit_payload)
+        if waitForResponse:
+            return await self.sendAndWaitForResponse("events/emit", emit_payload)
+        await self.send("events/emit", emit_payload)
 
     async def subscribeToEvent(self, emitterId, eventId, handler):
         if not self._ecdh_private:

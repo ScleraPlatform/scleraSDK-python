@@ -140,6 +140,7 @@ class Event(MutableResource):
         targetListenerIds=None,
         targetUserIds=None,
         emitterSpec=None,
+        waitForResponse=True,
     ):
         if not self._client:
             raise RuntimeError(
@@ -153,6 +154,7 @@ class Event(MutableResource):
             targetListenerIds,
             targetUserIds,
             emitterId=emitter_id,
+            waitForResponse=waitForResponse,
         )
 
     def export(self) -> dict:
