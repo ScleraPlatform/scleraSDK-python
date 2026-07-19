@@ -1,4 +1,6 @@
 from .event_payload_variable import EventPayloadVariable
+from .event_parameter import EventParameter
+from .event_parameter_match import match_values_from_payload
 from .mutable_resource import MutableResource
 from .resource_id import parse_resource_ctor_arg, require_resource_id
 
@@ -12,9 +14,11 @@ class Event(MutableResource):
         self._description = None
         self._autoAccept = True
         self._payload_variables = []
+        self._parameters = []
         self._client = None
         self._registered_emitters = set()
         self._payload_var_unsubs = {}
+        self._param_unsubs = {}
 
         if opts.get("name"):
             self.setName(opts["name"], {"sync": False})
@@ -25,6 +29,9 @@ class Event(MutableResource):
         payload_variables = opts.get("payloadVariables") or []
         if payload_variables:
             self.setPayloadVariables(payload_variables, {"sync": False})
+        parameters = opts.get("parameters") or []
+        if parameters:
+            self.setParameters(parameters, {"sync": False})
 
     def _bind_payload_variable(self, variable, opts):
         if variable in self._payload_var_unsubs:
@@ -37,6 +44,18 @@ class Event(MutableResource):
         for unsub in self._payload_var_unsubs.values():
             unsub()
         self._payload_var_unsubs.clear()
+
+    def _bind_parameter(self, parameter, opts):
+        if parameter in self._param_unsubs:
+            return
+        self._param_unsubs[parameter] = parameter.onChange(
+            lambda p_opts: self._notify_change(p_opts or opts)
+        )
+
+    def _clear_parameter_bindings(self):
+        for unsub in self._param_unsubs.values():
+            unsub()
+        self._param_unsubs.clear()
 
     def setName(self, name, opts=None):
         self._name = name
@@ -69,9 +88,29 @@ class Event(MutableResource):
         self._notify_change(opts)
         return self
 
+    def setParameters(self, parameters, opts=None):
+        self._clear_parameter_bindings()
+        self._parameters = parameters
+        for parameter in parameters:
+            if isinstance(parameter, EventParameter):
+                self._bind_parameter(parameter, opts)
+        self._notify_change(opts)
+        return self
+
+    def addParameter(self, parameter, opts=None):
+        if isinstance(parameter, EventParameter):
+            self._bind_parameter(parameter, opts)
+        self._parameters.append(parameter)
+        self._notify_change(opts)
+        return self
+
     @property
     def id(self):
         return self._id
+
+    @property
+    def parameters(self):
+        return list(self._parameters)
 
     def _bindClient(self, client):
         self._client = client
@@ -134,26 +173,79 @@ class Event(MutableResource):
 
         return resolved
 
+    def _emit_options(self, payload, arg2, arg3, arg4):
+        if isinstance(arg2, dict) and not isinstance(arg2, list):
+            # Distinguish options object from accidental plain dict used as targetListenerIds
+            # Options keys: match, targetListenerIds, targetUserIds, emitter, emitterSpec
+            keys = set(arg2.keys())
+            option_keys = {"match", "targetListenerIds", "targetUserIds", "emitter", "emitterSpec"}
+            if keys & option_keys or "match" in arg2:
+                return {
+                    "payload": payload,
+                    "match": arg2.get("match"),
+                    "targetListenerIds": arg2.get("targetListenerIds"),
+                    "targetUserIds": arg2.get("targetUserIds"),
+                    "emitterSpec": arg2.get("emitter") or arg2.get("emitterSpec") or arg3,
+                }
+        return {
+            "payload": payload,
+            "targetListenerIds": arg2,
+            "targetUserIds": arg3,
+            "emitterSpec": arg4,
+        }
+
     async def emit(
         self,
-        payload,
+        payload=None,
         targetListenerIds=None,
         targetUserIds=None,
         emitterSpec=None,
         waitForResponse=True,
+        **kwargs,
     ):
+        if payload is None:
+            payload = {}
         if not self._client:
             raise RuntimeError(
                 f'Event "{self._id}" is not registered. Call registerEvents() or add it to a Subdevice on a connected hub.'
             )
-        resolved = self._resolve_emitter(emitterSpec)
+
+        # Support emit(payload, { match, ... })
+        opts = self._emit_options(payload, targetListenerIds, targetUserIds, emitterSpec)
+        if kwargs.get("match") is not None:
+            opts["match"] = kwargs["match"]
+        if kwargs.get("waitForResponse") is not None:
+            waitForResponse = kwargs["waitForResponse"]
+
+        resolved = self._resolve_emitter(opts.get("emitterSpec"))
         emitter_id = None if resolved is None else resolved
+
+        target_ids = opts.get("targetListenerIds")
+        target_users = opts.get("targetUserIds")
+        if opts.get("match") is not None:
+            target_ids = self._client._resolveListenersForMatch(
+                self._id, opts["match"], emitterId=emitter_id
+            )
+            if opts.get("targetUserIds") is None:
+                target_users = None
+
         return await self._client.emitEvent(
             self._id,
-            payload,
-            targetListenerIds,
-            targetUserIds,
+            opts["payload"],
+            target_ids,
+            target_users,
             emitterId=emitter_id,
+            waitForResponse=waitForResponse,
+        )
+
+    async def emitMatching(self, payload=None, emitterSpec=None, waitForResponse=True):
+        if payload is None:
+            payload = {}
+        schema = self.export().get("parameterSchema")
+        match = match_values_from_payload(payload, schema)
+        return await self.emit(
+            payload,
+            {"match": match, "emitter": emitterSpec},
             waitForResponse=waitForResponse,
         )
 
@@ -174,6 +266,12 @@ class Event(MutableResource):
             obj["payloadSchema"] = {
                 "type": "object",
                 "properties": {v.id: v.export() for v in self._payload_variables},
+            }
+
+        if self._parameters:
+            obj["parameterSchema"] = {
+                "type": "object",
+                "properties": {p.id: p.export() for p in self._parameters},
             }
 
         return obj

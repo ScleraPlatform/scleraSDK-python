@@ -6,6 +6,8 @@ from .personal import Personal
 from .app import App, WebhookSignatureError
 from .event import Event
 from .event_payload_variable import EventPayloadVariable
+from .event_parameter import EventParameter
+from .event_parameter_match import match_event_parameters, match_values_from_payload
 from .subdevice import Subdevice
 from .mutable_resource import MutableResource
 from .resource_change_notifier import ResourceChangeNotifier
@@ -21,6 +23,9 @@ __all__ = [
     "WebhookSignatureError",
     "Event",
     "EventPayloadVariable",
+    "EventParameter",
+    "match_event_parameters",
+    "match_values_from_payload",
     "Subdevice",
     "MutableResource",
     "ResourceChangeNotifier",

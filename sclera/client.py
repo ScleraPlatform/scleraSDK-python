@@ -17,6 +17,7 @@ from .subdevice import Subdevice
 from .subdevice_id import build_subdevice_public_id
 from .sync_options import normalize_register_opts
 from .color import normalize_optional_color
+from .event_parameter_match import match_event_parameters
 
 SYNC_DEBOUNCE_MS = 50
 
@@ -45,6 +46,7 @@ class ScleraClient(ResourceHost):
         self._emitter_channel_keys = {}
         self._channel_keys = {}
         self._event_callbacks = {}
+        self._listener_params = {}  # "emitterId:eventId" → {listenerClientId: parameters}
         self._session_active = False
         self._hub_client_id = None
         self._sync_timers = {}
@@ -415,6 +417,7 @@ class ScleraClient(ResourceHost):
         )
 
         listeners = response.get("listeners", []) if isinstance(response, dict) else []
+        self._remember_listeners(listeners)
         for listener in listeners:
             await self._send_auth_grant(
                 listener.get("listenerClientId"),
@@ -451,6 +454,7 @@ class ScleraClient(ResourceHost):
         )
 
         listeners = response.get("listeners", []) if isinstance(response, dict) else []
+        self._remember_listeners(listeners)
         for listener in listeners:
             await self._send_auth_grant(
                 listener.get("listenerClientId"),
@@ -498,20 +502,30 @@ class ScleraClient(ResourceHost):
             return await self.sendAndWaitForResponse("events/emit", emit_payload)
         await self.send("events/emit", emit_payload)
 
-    async def subscribeToEvent(self, emitterId, eventId, handler):
+    async def subscribeToEvent(self, emitterId, eventId, handler=None, parameters=None):
         if not self._ecdh_private:
             raise RuntimeError("Not connected. Call connect() first.")
+        if isinstance(handler, dict) and parameters is None and "handler" in handler:
+            parameters = handler.get("parameters")
+            handler = handler.get("handler")
         listener_pub = self._ecdh_private.public_key().public_bytes(
             Encoding.X962, PublicFormat.UncompressedPoint
         )
-        self._event_callbacks[f"{emitterId}:{eventId}"] = handler
+        if handler:
+            self._event_callbacks[f"{emitterId}:{eventId}"] = handler
+        body = {
+            "emitterId": emitterId,
+            "eventId": eventId,
+            "listenerPubKey": base64.b64encode(listener_pub).decode("ascii"),
+        }
+        if parameters is not None:
+            body["parameters"] = parameters
+        return await self.sendAndWaitForResponse("events/subscribe", body)
+
+    async def updateSubscriptionParams(self, emitterId, eventId, parameters):
         return await self.sendAndWaitForResponse(
-            "events/subscribe",
-            {
-                "emitterId": emitterId,
-                "eventId": eventId,
-                "listenerPubKey": base64.b64encode(listener_pub).decode("ascii"),
-            },
+            "events/updateParams",
+            {"emitterId": emitterId, "eventId": eventId, "parameters": parameters},
         )
 
     async def unsubscribeFromEvent(self, emitterId, eventId):
@@ -521,6 +535,37 @@ class ScleraClient(ResourceHost):
             "events/unsubscribe",
             {"emitterId": emitterId, "eventId": eventId},
         )
+
+    def _resolveListenersForMatch(self, eventId, match, emitterId=None):
+        map_key = self._listener_params_key(emitterId, eventId)
+        listeners = self._listener_params.get(map_key) or {}
+        return [
+            lid
+            for lid, params in listeners.items()
+            if match_event_parameters(params or {}, match)
+        ]
+
+    def _normalize_emitter_key(self, emitter_id):
+        if emitter_id is None or emitter_id == "":
+            return None
+        if self._hub_client_id and emitter_id == self._hub_client_id:
+            return None
+        return emitter_id
+
+    def _listener_params_key(self, emitter_id, event_id):
+        return f"{self._normalize_emitter_key(emitter_id) or ''}:{event_id}"
+
+    def _remember_listener(self, listener):
+        if not listener or not listener.get("listenerClientId") or not listener.get("eventId"):
+            return
+        map_key = self._listener_params_key(listener.get("emitterId"), listener["eventId"])
+        self._listener_params.setdefault(map_key, {})[listener["listenerClientId"]] = (
+            listener.get("parameters") or {}
+        )
+
+    def _remember_listeners(self, listeners):
+        for listener in listeners or []:
+            self._remember_listener(listener)
 
     async def getPendingRequests(self):
         return await self.sendAndWaitForResponse("events/getPendingRequests", {})
@@ -603,6 +648,8 @@ class ScleraClient(ResourceHost):
 
                 if type_ == "events/subGranted":
                     await self._handle_sub_granted(data)
+                elif type_ == "events/subParamsUpdated":
+                    self._handle_sub_params_updated(data)
                 elif type_ == "events/authGrant":
                     self._handle_auth_grant(data)
                 elif type_ == "events/incoming":
@@ -612,6 +659,10 @@ class ScleraClient(ResourceHost):
                 elif type_ == "events/subscriptionRevoked":
                     self._channel_keys.pop(f"{data.get('emitterId')}:{data.get('eventId')}", None)
                     self._event_callbacks.pop(f"{data.get('emitterId')}:{data.get('eventId')}", None)
+                    map_key = self._listener_params_key(data.get("emitterId"), data.get("eventId"))
+                    listeners = self._listener_params.get(map_key)
+                    if listeners is not None:
+                        listeners.pop(data.get("listenerClientId"), None)
                     self._emit("events/subscriptionRevoked", data)
                 elif type_ == "events/subscriptionRejected":
                     self._emit("events/subscriptionRejected", data)
@@ -671,6 +722,14 @@ class ScleraClient(ResourceHost):
         await self.sendAndWaitForResponse("events/authGrant", payload)
 
     async def _handle_sub_granted(self, data):
+        self._remember_listener(
+            {
+                "listenerClientId": data.get("listenerClientId"),
+                "eventId": data.get("eventId"),
+                "emitterId": data.get("emitterId"),
+                "parameters": data.get("parameters") or {},
+            }
+        )
         await self._send_auth_grant(
             data.get("listenerClientId"),
             data.get("listenerPubKey"),
@@ -678,6 +737,17 @@ class ScleraClient(ResourceHost):
             data.get("subscriptionId"),
             data.get("emitterId"),
         )
+
+    def _handle_sub_params_updated(self, data):
+        self._remember_listener(
+            {
+                "listenerClientId": data.get("listenerClientId"),
+                "eventId": data.get("eventId"),
+                "emitterId": data.get("emitterId"),
+                "parameters": data.get("parameters") or {},
+            }
+        )
+        self._emit("events/subParamsUpdated", data)
 
     def _handle_auth_grant(self, data):
         emitter_id = data.get("emitterId")

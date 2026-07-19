@@ -13,6 +13,7 @@ from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from .resource_host import ResourceHost
 from .subdevice import Subdevice
 from .color import normalize_optional_color
+from .event_parameter_match import match_event_parameters
 
 
 class WebhookSignatureError(Exception):
@@ -50,6 +51,8 @@ class App(ResourceHost):
         self._emitter_channel_keys = {}
         self._channel_keys = {}
         self._event_callbacks = {}
+        self._listener_params = {}
+        self._app_internal_id = None
 
         if color is not None:
             self.setColor(color)
@@ -186,12 +189,14 @@ class App(ResourceHost):
             payload = response.json()
 
         listeners = payload.get("listeners", []) if isinstance(payload, dict) else []
+        self._remember_listeners(listeners)
         for listener in listeners:
             await self._send_auth_grant(
                 listener.get("listenerClientId"),
                 listener.get("listenerPubKey"),
                 listener.get("eventId"),
                 listener.get("subscriptionId"),
+                listener.get("emitterId"),
             )
         return payload
 
@@ -229,11 +234,22 @@ class App(ResourceHost):
             response.raise_for_status()
             return response.json()
 
-    async def subscribeToEvent(self, emitterId, eventId, handler):
+    async def subscribeToEvent(self, emitterId, eventId, handler=None, parameters=None):
+        if isinstance(handler, dict) and parameters is None and "handler" in handler:
+            parameters = handler.get("parameters")
+            handler = handler.get("handler")
         listener_pub = self._ecdh_private.public_key().public_bytes(
             Encoding.X962, PublicFormat.UncompressedPoint
         )
-        self._event_callbacks[f"{emitterId}:{eventId}"] = handler
+        if handler:
+            self._event_callbacks[f"{emitterId}:{eventId}"] = handler
+        body = {
+            "emitterId": emitterId,
+            "eventId": eventId,
+            "listenerPubKey": base64.b64encode(listener_pub).decode("ascii"),
+        }
+        if parameters is not None:
+            body["parameters"] = parameters
         async with httpx.AsyncClient() as client:
             response = await client.post(
                 self._rest("/events/subscribe"),
@@ -241,14 +257,57 @@ class App(ResourceHost):
                     "Authorization": self._basic_auth(),
                     "Content-Type": "application/json",
                 },
-                json={
-                    "emitterId": emitterId,
-                    "eventId": eventId,
-                    "listenerPubKey": base64.b64encode(listener_pub).decode("ascii"),
-                },
+                json=body,
             )
             response.raise_for_status()
             return response.json()
+
+    async def updateSubscriptionParams(self, emitterId, eventId, parameters):
+        async with httpx.AsyncClient() as client:
+            response = await client.post(
+                self._rest("/events/updateParams"),
+                headers={
+                    "Authorization": self._basic_auth(),
+                    "Content-Type": "application/json",
+                },
+                json={"emitterId": emitterId, "eventId": eventId, "parameters": parameters},
+            )
+            response.raise_for_status()
+            return response.json()
+
+    def _resolveListenersForMatch(self, eventId, match, emitterId=None):
+        map_key = self._listener_params_key(emitterId, eventId)
+        listeners = self._listener_params.get(map_key) or {}
+        return [
+            lid
+            for lid, params in listeners.items()
+            if match_event_parameters(params or {}, match)
+        ]
+
+    def _normalize_emitter_key(self, emitter_id):
+        if emitter_id is None or emitter_id == "":
+            return None
+        if self._app_internal_id and emitter_id == self._app_internal_id:
+            return None
+        return emitter_id
+
+    def _listener_params_key(self, emitter_id, event_id):
+        return f"{self._normalize_emitter_key(emitter_id) or ''}:{event_id}"
+
+    def _remember_listener(self, listener):
+        if not listener or not listener.get("listenerClientId") or not listener.get("eventId"):
+            return
+        raw = listener.get("emitterId")
+        if raw and isinstance(raw, str) and ":" not in raw and not self._app_internal_id:
+            self._app_internal_id = raw
+        map_key = self._listener_params_key(raw, listener["eventId"])
+        self._listener_params.setdefault(map_key, {})[listener["listenerClientId"]] = (
+            listener.get("parameters") or {}
+        )
+
+    def _remember_listeners(self, listeners):
+        for listener in listeners or []:
+            self._remember_listener(listener)
 
     async def unsubscribeFromEvent(self, emitterId, eventId):
         self._channel_keys.pop(f"{emitterId}:{eventId}", None)
@@ -350,6 +409,9 @@ class App(ResourceHost):
             if type_ == "events/subGranted":
                 self._handle_sub_granted(data)
                 return {"ok": True}
+            if type_ == "events/subParamsUpdated":
+                self._handle_sub_params_updated(data)
+                return {"ok": True}
             if type_ == "events/authGrant":
                 self._handle_auth_grant(data)
                 return {"ok": True}
@@ -362,6 +424,10 @@ class App(ResourceHost):
             if type_ == "events/subscriptionRevoked":
                 self._channel_keys.pop(f"{data.get('emitterId')}:{data.get('eventId')}", None)
                 self._event_callbacks.pop(f"{data.get('emitterId')}:{data.get('eventId')}", None)
+                map_key = self._listener_params_key(data.get("emitterId"), data.get("eventId"))
+                listeners = self._listener_params.get(map_key)
+                if listeners is not None:
+                    listeners.pop(data.get("listenerClientId"), None)
                 self._emit("events/subscriptionRevoked", data)
                 return {"ok": True}
             if type_ == "events/subscriptionRejected":
@@ -469,6 +535,14 @@ class App(ResourceHost):
     def _handle_sub_granted(self, data):
         import asyncio
 
+        self._remember_listener(
+            {
+                "listenerClientId": data.get("listenerClientId"),
+                "eventId": data.get("eventId"),
+                "emitterId": data.get("emitterId"),
+                "parameters": data.get("parameters") or {},
+            }
+        )
         try:
             asyncio.create_task(
                 self._send_auth_grant(
@@ -481,6 +555,17 @@ class App(ResourceHost):
             )
         except RuntimeError:
             pass
+
+    def _handle_sub_params_updated(self, data):
+        self._remember_listener(
+            {
+                "listenerClientId": data.get("listenerClientId"),
+                "eventId": data.get("eventId"),
+                "emitterId": data.get("emitterId"),
+                "parameters": data.get("parameters") or {},
+            }
+        )
+        self._emit("events/subParamsUpdated", data)
 
     def _handle_auth_grant(self, data):
         emitter_id = data.get("emitterId")
