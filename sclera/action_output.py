@@ -12,8 +12,7 @@ class ActionOutput(MutableResource):
         self._name = None
         self._description = None
         self._type = "string"
-        self._schema = None
-        self._items = None
+        self._output_schema = None
 
         if opts.get("name"):
             self.setName(opts["name"], {"sync": False})
@@ -21,14 +20,16 @@ class ActionOutput(MutableResource):
             self.setDescription(opts["description"], {"sync": False})
         if opts.get("type"):
             self.setType(opts["type"], {"sync": False})
-        if opts.get("schema") is not None:
-            self.setSchema(opts["schema"], {"sync": False})
-        if opts.get("items") is not None:
-            self.setItems(opts["items"], {"sync": False})
+        if opts.get("outputSchema") is not None:
+            self.setOutputSchema(opts["outputSchema"], {"sync": False})
 
     @property
     def id(self):
         return self._id
+
+    @property
+    def outputSchema(self):
+        return dict(self._output_schema) if self._output_schema is not None else None
 
     def setName(self, name, opts=None):
         if not isinstance(name, str) or len(name) == 0:
@@ -51,17 +52,10 @@ class ActionOutput(MutableResource):
         self._notify_change(opts)
         return self
 
-    def setSchema(self, schema, opts=None):
+    def setOutputSchema(self, schema, opts=None):
         if not isinstance(schema, dict):
-            raise ValueError("ActionOutput schema must be a dict")
-        self._schema = dict(schema)
-        self._notify_change(opts)
-        return self
-
-    def setItems(self, items, opts=None):
-        if not isinstance(items, dict):
-            raise ValueError("ActionOutput items must be a dict")
-        self._items = dict(items)
+            raise ValueError("ActionOutput outputSchema must be a dict")
+        self._output_schema = dict(schema)
         self._notify_change(opts)
         return self
 
@@ -73,9 +67,7 @@ class ActionOutput(MutableResource):
 
         if self._description is not None:
             obj["description"] = self._description
-        if self._schema is not None:
-            obj["schema"] = self._schema
-        if self._items is not None:
-            obj["items"] = self._items
+        if self._output_schema is not None:
+            obj["outputSchema"] = self._output_schema
 
         return obj
