@@ -6,6 +6,7 @@ from .action_output import ActionOutput
 from .mutable_resource import MutableResource
 from .resource_id import parse_resource_ctor_arg, require_resource_id
 from .color import normalize_optional_color
+from .output_schema_validate import validate_action_result
 
 
 def normalize_exec_result(raw, outputs, action_id):
@@ -197,6 +198,15 @@ class Action(MutableResource):
             f'Action "{self._id}": target must be an externalId string or a Subdevice instance'
         )
 
+    def _finalize_exec_result(self, raw):
+        normalized = normalize_exec_result(raw, self._outputs, self._id)
+        if self._outputs:
+            validate_action_result(
+                normalized,
+                [o.export() for o in self._outputs],
+            )
+        return normalized
+
     async def exec(self, params=None, caller=None, target_spec=None):
         if not self._exec:
             raise RuntimeError(f'Action "{self._id}" has no exec function')
@@ -218,17 +228,17 @@ class Action(MutableResource):
             result = self._exec(params or {}, caller=caller, context=context)
             if asyncio.iscoroutine(result):
                 result = await result
-            return normalize_exec_result(result, self._outputs, self._id)
+            return self._finalize_exec_result(result)
         elif "caller" in sig.parameters:
             result = self._exec(params or {}, caller=caller)
             if asyncio.iscoroutine(result):
                 result = await result
-            return normalize_exec_result(result, self._outputs, self._id)
+            return self._finalize_exec_result(result)
 
         result = self._exec(*call_args)
         if asyncio.iscoroutine(result):
             result = await result
-        return normalize_exec_result(result, self._outputs, self._id)
+        return self._finalize_exec_result(result)
 
     def export(self) -> dict:
         if not self._name:

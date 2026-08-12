@@ -1,6 +1,7 @@
 from .event_payload_variable import EventPayloadVariable
 from .event_parameter import EventParameter
 from .event_parameter_match import match_values_from_payload
+from .output_schema_validate import validate_event_payload
 from .mutable_resource import MutableResource
 from .resource_id import parse_resource_ctor_arg, require_resource_id
 
@@ -228,6 +229,9 @@ class Event(MutableResource):
             )
             if opts.get("targetUserIds") is None:
                 target_users = None
+
+        exported = self.export()
+        validate_event_payload(opts["payload"], exported.get("payloadSchema"))
 
         return await self._client.emitEvent(
             self._id,

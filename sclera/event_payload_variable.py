@@ -14,6 +14,7 @@ class EventPayloadVariable(MutableResource):
         self._type = "string"
         self._default_value = None
         self._has_default = False
+        self._output_schema = None
 
         if opts.get("name"):
             self.setName(opts["name"], {"sync": False})
@@ -23,10 +24,16 @@ class EventPayloadVariable(MutableResource):
             self.setType(opts["type"], {"sync": False})
         if opts.get("defaultValue") is not None:
             self.setDefaultValue(opts["defaultValue"], {"sync": False})
+        if opts.get("outputSchema") is not None:
+            self.setOutputSchema(opts["outputSchema"], {"sync": False})
 
     @property
     def id(self):
         return self._id
+
+    @property
+    def outputSchema(self):
+        return dict(self._output_schema) if self._output_schema is not None else None
 
     def setName(self, name, opts=None):
         self._name = name
@@ -51,6 +58,13 @@ class EventPayloadVariable(MutableResource):
         self._notify_change(opts)
         return self
 
+    def setOutputSchema(self, schema, opts=None):
+        if not isinstance(schema, dict):
+            raise ValueError("EventPayloadVariable outputSchema must be a dict")
+        self._output_schema = dict(schema)
+        self._notify_change(opts)
+        return self
+
     def export(self) -> dict:
         obj = {"name": self._name, "type": self._type}
 
@@ -58,5 +72,7 @@ class EventPayloadVariable(MutableResource):
             obj["description"] = self._description
         if self._has_default:
             obj["default"] = self._default_value
+        if self._output_schema is not None:
+            obj["outputSchema"] = self._output_schema
 
         return obj
