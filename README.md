@@ -32,7 +32,24 @@ await app.registerSubdevices(subdevice_list)
 - Missing keys in the payload/result are allowed. Extra keys are allowed unless the schema sets `additionalProperties: False`.
 - A failed check raises; the event is not emitted and the action result is not returned.
 
-`setType()` only accepts the types listed above.
+`setType()` on payload fields and outputs only accepts `string` | `number` | `boolean` | `object` | `array`. Action parameters also accept `enum`.
+
+## Action parameter enums
+
+`ActionParameter.setType("enum")` plus `setEnumValues()` renders a dropdown in the flow editor (no input pin by default). Values may be primitives or `EnumValue({ "key", "value" })` pairs.
+
+```python
+from sclera import ActionParameter, EnumValue
+
+ActionParameter("op").setName("Op").setType("enum").setEnumValues([
+    EnumValue({"key": "Equals", "value": "=="}),
+    "!=",
+])
+
+ActionParameter("mode").setName("Mode").setType("enum").setEnumValues(
+    ["auto", "manual"]
+).setShowAsSocket(True)
+```
 
 ```python
 from sclera import (
