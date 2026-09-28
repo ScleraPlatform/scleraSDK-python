@@ -28,6 +28,10 @@ class Subdevice(MutableResource):
         self._color = None
         self._metadata = metadata
         self._connected = bool(connected) if connected is not None else True
+        self._unauthorized = False
+        self._unauthorized_message = None
+        self._degraded = False
+        self._degraded_message = None
         self._actions = {}
         self._events = {}
         self._host = None
@@ -167,6 +171,27 @@ class Subdevice(MutableResource):
         self._notify_change(opts)
         return self
 
+    def setUnauthorized(self, value, opts=None):
+        """Live-set the "unauthorized" status (e.g. expired/revoked credentials).
+        Only meaningful while `connected` is True; the server hides status while
+        disconnected regardless of this flag. If both unauthorized and degraded
+        are set, unauthorized wins. `opts` may include `message` and `sync`."""
+        opts = opts or {}
+        self._unauthorized = bool(value)
+        self._unauthorized_message = opts.get("message") if self._unauthorized else None
+        self._notify_change(opts)
+        return self
+
+    def setDegraded(self, value, opts=None):
+        """Live-set the "degraded" status (e.g. rate limited, partial
+        functionality). Only meaningful while `connected` is True and while not
+        unauthorized. `opts` may include `message` and `sync`."""
+        opts = opts or {}
+        self._degraded = bool(value)
+        self._degraded_message = opts.get("message") if self._degraded else None
+        self._notify_change(opts)
+        return self
+
     def addAction(self, action, opts=None):
         if not isinstance(action, Action):
             raise TypeError("action must be an Action instance")
@@ -245,6 +270,38 @@ class Subdevice(MutableResource):
     def connected(self):
         return self._connected
 
+    @property
+    def unauthorized(self):
+        return self._unauthorized
+
+    @property
+    def degraded(self):
+        return self._degraded
+
+    @property
+    def statusValue(self):
+        """"unauthorized" | "degraded" | None (unauthorized wins if both are set)."""
+        if self._unauthorized:
+            return "unauthorized"
+        if self._degraded:
+            return "degraded"
+        return None
+
+    @property
+    def statusMessage(self):
+        if self._unauthorized:
+            return self._unauthorized_message
+        if self._degraded:
+            return self._degraded_message
+        return None
+
+    @property
+    def status(self):
+        """Computed 4-state status: "disconnected" | "unauthorized" | "degraded" | "connected"."""
+        if not self._connected:
+            return "disconnected"
+        return self.statusValue or "connected"
+
     def toProposed(self):
         if not self._name:
             raise ValueError("Subdevice requires a name")
@@ -264,6 +321,10 @@ class Subdevice(MutableResource):
             "name": self._name,
             "connected": self._connected,
         }
+        status_value = self.statusValue
+        if status_value is not None:
+            result["status"] = status_value
+            result["statusMessage"] = self.statusMessage
         if self._device_type:
             result["deviceType"] = self._device_type
         if self._color is not None:

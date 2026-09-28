@@ -39,6 +39,10 @@ class ScleraClient(ResourceHost):
         self._config = {}
         self._configPath = configPath
         self._color = None
+        self._unauthorized = False
+        self._unauthorized_message = None
+        self._degraded = False
+        self._degraded_message = None
         self._event_handlers = {}
         self._listen_task = None
 
@@ -67,6 +71,65 @@ class ScleraClient(ResourceHost):
 
     def scheduleConnectionProfileSync(self, opts=None):
         self._schedule_resource_sync("connectionProfile", opts)
+
+    def setUnauthorized(self, value, opts=None):
+        """Live-set the "unauthorized" status for this connection itself (as
+        opposed to one of its subdevices). Only meaningful while connected; the
+        server hides status while disconnected regardless of this flag. If both
+        unauthorized and degraded are set, unauthorized wins."""
+        opts = opts or {}
+        self._unauthorized = bool(value)
+        self._unauthorized_message = opts.get("message") if self._unauthorized else None
+        self.scheduleConnectionStatusSync(opts)
+        return self
+
+    def setDegraded(self, value, opts=None):
+        """Live-set the "degraded" status for this connection itself."""
+        opts = opts or {}
+        self._degraded = bool(value)
+        self._degraded_message = opts.get("message") if self._degraded else None
+        self.scheduleConnectionStatusSync(opts)
+        return self
+
+    @property
+    def unauthorized(self):
+        return self._unauthorized
+
+    @property
+    def degraded(self):
+        return self._degraded
+
+    @property
+    def statusValue(self):
+        """"unauthorized" | "degraded" | None (unauthorized wins if both are set)."""
+        if self._unauthorized:
+            return "unauthorized"
+        if self._degraded:
+            return "degraded"
+        return None
+
+    @property
+    def statusMessage(self):
+        if self._unauthorized:
+            return self._unauthorized_message
+        if self._degraded:
+            return self._degraded_message
+        return None
+
+    @property
+    def status(self):
+        """Computed 4-state status: "disconnected" | "unauthorized" | "degraded" | "connected"."""
+        if not self.connected:
+            return "disconnected"
+        return self.statusValue or "connected"
+
+    @property
+    def connected(self):
+        """Live transport connectivity (True once the WS session is active)."""
+        return bool(self._session_active and self._ws)
+
+    def scheduleConnectionStatusSync(self, opts=None):
+        self._schedule_resource_sync("connectionStatus", opts)
 
     def addAction(self, action, opts=None):
         super().addAction(action)
@@ -232,6 +295,8 @@ class ScleraClient(ResourceHost):
             await self.registerSubdevices(None, {"replace": replace, "sync": True})
         elif resource == "connectionProfile":
             await self.registerConnectionProfile({"sync": True})
+        elif resource == "connectionStatus":
+            await self.registerConnectionStatus({"sync": True})
 
     async def registerConnectionProfile(self, opts=None):
         sync_opts = normalize_register_opts(opts)
@@ -242,6 +307,17 @@ class ScleraClient(ResourceHost):
         return await self.sendAndWaitForResponse(
             "connection/setProfile",
             {"color": self._color},
+        )
+
+    async def registerConnectionStatus(self, opts=None):
+        sync_opts = normalize_register_opts(opts)
+        status = self.statusValue
+        status_message = self.statusMessage
+        if not sync_opts["sync"]:
+            return {"ok": True, "localOnly": True, "status": status, "statusMessage": status_message}
+        return await self.sendAndWaitForResponse(
+            "connection/setStatus",
+            {"status": status, "statusMessage": status_message},
         )
 
     async def connect(self):
@@ -302,6 +378,8 @@ class ScleraClient(ResourceHost):
             await self.registerSubdevices(None, {"replace": True, "sync": True})
         if self._color is not None:
             await self.registerConnectionProfile({"sync": True})
+        if self.statusValue is not None:
+            await self.registerConnectionStatus({"sync": True})
 
     async def pair(
         self,
