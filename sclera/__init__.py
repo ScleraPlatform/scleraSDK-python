@@ -13,6 +13,17 @@ from .subdevice import Subdevice
 from .mutable_resource import MutableResource
 from .resource_change_notifier import ResourceChangeNotifier
 from .subdevice_id import SUBDEVICE_ID_SEP, build_subdevice_public_id
+from .exec_target import (
+    EXECUTE_ON,
+    ON_UNAVAILABLE,
+    is_special_execute_on,
+    is_connection_id_target,
+    validate_execute_on,
+    validate_on_unavailable,
+    build_action_ref,
+    parse_action_ref,
+    resolve_node_exec_target,
+)
 
 __all__ = [
     "Action",
@@ -34,4 +45,13 @@ __all__ = [
     "ResourceChangeNotifier",
     "build_subdevice_public_id",
     "SUBDEVICE_ID_SEP",
+    "EXECUTE_ON",
+    "ON_UNAVAILABLE",
+    "is_special_execute_on",
+    "is_connection_id_target",
+    "validate_execute_on",
+    "validate_on_unavailable",
+    "build_action_ref",
+    "parse_action_ref",
+    "resolve_node_exec_target",
 ]
