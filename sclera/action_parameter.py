@@ -1,6 +1,7 @@
 from .enum_value import EnumValue, is_enum_primitive
 from .mutable_resource import MutableResource
 from .resource_id import parse_resource_ctor_arg, require_resource_id
+from .visible_when import assert_valid_visible_when_condition
 
 VALID_TYPES = ("string", "number", "boolean", "object", "array", "enum")
 OPTION_TYPES = frozenset(("string", "number", "boolean", "enum"))
@@ -30,6 +31,7 @@ class ActionParameter(MutableResource):
         self._enumValues = None
         self._showAsOption = None
         self._showAsSocket = None
+        self._visibleWhen = None
 
         if opts.get("name"):
             self.setName(opts["name"], {"sync": False})
@@ -47,6 +49,8 @@ class ActionParameter(MutableResource):
             self.setShowAsOption(opts["showAsOption"], {"sync": False})
         if "showAsSocket" in opts:
             self.setShowAsSocket(opts["showAsSocket"], {"sync": False})
+        if opts.get("visibleWhen") is not None:
+            self.setVisibleWhen(opts["visibleWhen"], {"sync": False})
 
     @property
     def id(self):
@@ -112,6 +116,20 @@ class ActionParameter(MutableResource):
         self._notify_change(opts)
         return self
 
+    def setVisibleWhen(self, visibleWhen, opts=None):
+        """Declarative visibility condition, evaluated by the flow editor
+        against the current values of the *other* parameters of the same
+        action. Replaces the old "one action, several behaviors" mutation
+        pattern; see docs/PLAN_MIGRACION_PLUGINS_V2.md #1.2."""
+        assert_valid_visible_when_condition(visibleWhen, f'ActionParameter "{self._id}"')
+        self._visibleWhen = visibleWhen
+        self._notify_change(opts)
+        return self
+
+    @property
+    def visibleWhen(self):
+        return self._visibleWhen
+
     def _assert_unique_enum_values(self):
         seen_values = set()
         for item in self._enumValues:
@@ -174,5 +192,7 @@ class ActionParameter(MutableResource):
             obj["defaultValue"] = self._defaultValue
         if self._enumValues is not None:
             obj["enumValues"] = [item.export() for item in self._enumValues]
+        if self._visibleWhen is not None:
+            obj["visibleWhen"] = self._visibleWhen
 
         return obj

@@ -13,6 +13,14 @@ from .subdevice import Subdevice
 from .mutable_resource import MutableResource
 from .resource_change_notifier import ResourceChangeNotifier
 from .subdevice_id import SUBDEVICE_ID_SEP, build_subdevice_public_id
+from .visible_when import (
+    VISIBLE_WHEN_OPERATORS,
+    VISIBLE_WHEN_VALUE_OPERATORS,
+    VISIBLE_WHEN_STRUCTURAL_OPERATORS,
+    assert_valid_visible_when_condition,
+    collect_visible_when_param_refs,
+    assert_valid_visible_when_references,
+)
 
 __all__ = [
     "Action",
@@ -34,4 +42,10 @@ __all__ = [
     "ResourceChangeNotifier",
     "build_subdevice_public_id",
     "SUBDEVICE_ID_SEP",
+    "VISIBLE_WHEN_OPERATORS",
+    "VISIBLE_WHEN_VALUE_OPERATORS",
+    "VISIBLE_WHEN_STRUCTURAL_OPERATORS",
+    "assert_valid_visible_when_condition",
+    "collect_visible_when_param_refs",
+    "assert_valid_visible_when_references",
 ]
