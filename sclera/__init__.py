@@ -15,6 +15,14 @@ from .mutable_resource import MutableResource
 from .resource_change_notifier import ResourceChangeNotifier
 from .subdevice_id import SUBDEVICE_ID_SEP, build_subdevice_public_id
 from .annotations import ANNOTATION_DEFAULTS, ANNOTATION_KEYS, resolve_annotations
+from .visible_when import (
+    VISIBLE_WHEN_OPERATORS,
+    VISIBLE_WHEN_VALUE_OPERATORS,
+    VISIBLE_WHEN_STRUCTURAL_OPERATORS,
+    assert_valid_visible_when_condition,
+    collect_visible_when_param_refs,
+    assert_valid_visible_when_references,
+)
 
 __all__ = [
     "Action",
@@ -40,4 +48,10 @@ __all__ = [
     "ANNOTATION_DEFAULTS",
     "ANNOTATION_KEYS",
     "resolve_annotations",
+    "VISIBLE_WHEN_OPERATORS",
+    "VISIBLE_WHEN_VALUE_OPERATORS",
+    "VISIBLE_WHEN_STRUCTURAL_OPERATORS",
+    "assert_valid_visible_when_condition",
+    "collect_visible_when_param_refs",
+    "assert_valid_visible_when_references",
 ]
