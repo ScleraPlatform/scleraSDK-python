@@ -22,6 +22,7 @@ from .visible_when import (
     collect_visible_when_param_refs,
     assert_valid_visible_when_references,
 )
+from .annotations import ANNOTATION_DEFAULTS, ANNOTATION_KEYS, resolve_annotations
 
 __all__ = [
     "Action",
@@ -50,4 +51,7 @@ __all__ = [
     "assert_valid_visible_when_condition",
     "collect_visible_when_param_refs",
     "assert_valid_visible_when_references",
+    "ANNOTATION_DEFAULTS",
+    "ANNOTATION_KEYS",
+    "resolve_annotations",
 ]

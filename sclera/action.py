@@ -9,6 +9,7 @@ from .color import normalize_optional_color
 from .output_schema_validate import validate_action_result
 from .i18n import assert_valid_default_locale, assert_valid_translation, assert_within_limits
 from .visible_when import assert_valid_visible_when_references
+from .annotations import assert_valid_annotations, resolve_annotations
 
 
 def normalize_exec_result(raw, outputs, action_id):
@@ -36,6 +37,7 @@ class Action(MutableResource):
         self._name = None
         self._description = None
         self._color = None
+        self._annotations = None
         self._parameters = []
         self._outputs = []
         self._exec = None
@@ -50,6 +52,8 @@ class Action(MutableResource):
             self.setDescription(opts["description"], {"sync": False})
         if opts.get("color") is not None:
             self.setColor(opts["color"], {"sync": False})
+        if opts.get("annotations") is not None:
+            self.setAnnotations(opts["annotations"], {"sync": False})
         if opts.get("exec"):
             self.setExec(opts["exec"])
         for parameter in opts.get("parameters") or []:
@@ -103,6 +107,25 @@ class Action(MutableResource):
         self._color = normalize_optional_color(color)
         self._notify_change(opts)
         return self
+
+    def setAnnotations(self, annotations, opts=None):
+        """MCP-style hints (`readOnly` / `destructive` / `idempotent`), all
+        optional. Missing keys are exported as-is (not filled in) --
+        consumers apply `resolve_annotations`'s conservative defaults
+        themselves. See docs/PLAN_MIGRACION_PLUGINS_V2.md §1.6."""
+        self._annotations = assert_valid_annotations(annotations, f'Action "{self._id}"')
+        self._notify_change(opts)
+        return self
+
+    @property
+    def annotations(self):
+        """Raw annotations as declared (only the keys that were set), or None."""
+        return dict(self._annotations) if self._annotations is not None else None
+
+    @property
+    def effectiveAnnotations(self):
+        """Annotations merged with the conservative defaults."""
+        return resolve_annotations(self._annotations)
 
     def setDefaultLocale(self, locale, opts=None):
         """Locale that name/description/parameter/output/enum base text is
@@ -305,6 +328,8 @@ class Action(MutableResource):
             obj["description"] = self._description
         if self._color is not None:
             obj["color"] = self._color
+        if self._annotations is not None:
+            obj["annotations"] = dict(self._annotations)
         if self._parameters:
             obj["parameters"] = [p.export() for p in self._parameters]
             assert_valid_visible_when_references(obj["parameters"], f'Action "{self._id}"')
