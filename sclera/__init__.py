@@ -23,6 +23,17 @@ from .visible_when import (
     assert_valid_visible_when_references,
 )
 from .annotations import ANNOTATION_DEFAULTS, ANNOTATION_KEYS, resolve_annotations
+from .exec_target import (
+    EXECUTE_ON,
+    ON_UNAVAILABLE,
+    is_special_execute_on,
+    is_connection_id_target,
+    validate_execute_on,
+    validate_on_unavailable,
+    build_action_ref,
+    parse_action_ref,
+    resolve_node_exec_target,
+)
 
 __all__ = [
     "Action",
@@ -54,4 +65,13 @@ __all__ = [
     "ANNOTATION_DEFAULTS",
     "ANNOTATION_KEYS",
     "resolve_annotations",
+    "EXECUTE_ON",
+    "ON_UNAVAILABLE",
+    "is_special_execute_on",
+    "is_connection_id_target",
+    "validate_execute_on",
+    "validate_on_unavailable",
+    "build_action_ref",
+    "parse_action_ref",
+    "resolve_node_exec_target",
 ]
