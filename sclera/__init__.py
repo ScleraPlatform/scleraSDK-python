@@ -13,6 +13,7 @@ from .subdevice import Subdevice
 from .mutable_resource import MutableResource
 from .resource_change_notifier import ResourceChangeNotifier
 from .subdevice_id import SUBDEVICE_ID_SEP, build_subdevice_public_id
+from .annotations import ANNOTATION_DEFAULTS, ANNOTATION_KEYS, resolve_annotations
 
 __all__ = [
     "Action",
@@ -34,4 +35,7 @@ __all__ = [
     "ResourceChangeNotifier",
     "build_subdevice_public_id",
     "SUBDEVICE_ID_SEP",
+    "ANNOTATION_DEFAULTS",
+    "ANNOTATION_KEYS",
+    "resolve_annotations",
 ]
