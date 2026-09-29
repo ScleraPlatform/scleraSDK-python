@@ -235,7 +235,8 @@ class ScleraClient(ResourceHost):
         subdevice._refresh_event_bindings()
 
     def _emitter_channel_key(self, emitter_id, event_id):
-        return f"{emitter_id}:{event_id}" if emitter_id else event_id
+        resolved = self._normalize_emitter_key(emitter_id)
+        return f"{resolved}:{event_id}" if resolved else event_id
 
     async def _ensure_hub_client_id(self):
         if self._hub_client_id:
@@ -529,6 +530,7 @@ class ScleraClient(ResourceHost):
                 self._bind_catalog_event(event)
         event_list = self.getEvents()
 
+        await self._ensure_hub_client_id()
         for event in event_list:
             key = self._emitter_channel_key(None, event.id)
             if key not in self._emitter_channel_keys:
@@ -642,6 +644,10 @@ class ScleraClient(ResourceHost):
         if emitter_id is None or emitter_id == "":
             return None
         if self._hub_client_id and emitter_id == self._hub_client_id:
+            return None
+        if self._config.get("deviceId") and emitter_id == self._config.get("deviceId"):
+            return None
+        if ":" not in str(emitter_id):
             return None
         return emitter_id
 
@@ -781,9 +787,14 @@ class ScleraClient(ResourceHost):
         if not listener_client_id or not listener_pub_key or not event_id:
             return
 
+        await self._ensure_hub_client_id()
         key = self._emitter_channel_key(emitter_id, event_id)
         channel_key = self._emitter_channel_keys.get(key)
         if not channel_key:
+            print(
+                f"[sclera] No emitter channel key for {key} — cannot send authGrant",
+                flush=True,
+            )
             return
 
         ephemeral = ec.generate_private_key(ec.SECP256R1())
