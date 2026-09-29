@@ -10,6 +10,7 @@ from .event_payload_variable import EventPayloadVariable
 from .event_parameter import EventParameter
 from .event_parameter_match import match_event_parameters, match_values_from_payload
 from .subdevice import Subdevice
+from .collection import Collection
 from .mutable_resource import MutableResource
 from .resource_change_notifier import ResourceChangeNotifier
 from .subdevice_id import SUBDEVICE_ID_SEP, build_subdevice_public_id
@@ -23,6 +24,14 @@ from .exec_target import (
     build_action_ref,
     parse_action_ref,
     resolve_node_exec_target,
+from .annotations import ANNOTATION_DEFAULTS, ANNOTATION_KEYS, resolve_annotations
+from .visible_when import (
+    VISIBLE_WHEN_OPERATORS,
+    VISIBLE_WHEN_VALUE_OPERATORS,
+    VISIBLE_WHEN_STRUCTURAL_OPERATORS,
+    assert_valid_visible_when_condition,
+    collect_visible_when_param_refs,
+    assert_valid_visible_when_references,
 )
 
 __all__ = [
@@ -41,6 +50,7 @@ __all__ = [
     "match_event_parameters",
     "match_values_from_payload",
     "Subdevice",
+    "Collection",
     "MutableResource",
     "ResourceChangeNotifier",
     "build_subdevice_public_id",
@@ -54,4 +64,13 @@ __all__ = [
     "build_action_ref",
     "parse_action_ref",
     "resolve_node_exec_target",
+    "ANNOTATION_DEFAULTS",
+    "ANNOTATION_KEYS",
+    "resolve_annotations",
+    "VISIBLE_WHEN_OPERATORS",
+    "VISIBLE_WHEN_VALUE_OPERATORS",
+    "VISIBLE_WHEN_STRUCTURAL_OPERATORS",
+    "assert_valid_visible_when_condition",
+    "collect_visible_when_param_refs",
+    "assert_valid_visible_when_references",
 ]
