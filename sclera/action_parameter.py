@@ -1,6 +1,7 @@
 from .enum_value import EnumValue, is_enum_primitive
 from .mutable_resource import MutableResource
 from .resource_id import parse_resource_ctor_arg, require_resource_id
+from .visible_when import assert_valid_visible_when_condition
 
 VALID_TYPES = ("string", "number", "boolean", "object", "array", "enum")
 OPTION_TYPES = frozenset(("string", "number", "boolean", "enum"))
@@ -30,6 +31,8 @@ class ActionParameter(MutableResource):
         self._enumValues = None
         self._showAsOption = None
         self._showAsSocket = None
+        self._optionsFrom = None
+        self._visibleWhen = None
 
         if opts.get("name"):
             self.setName(opts["name"], {"sync": False})
@@ -47,6 +50,10 @@ class ActionParameter(MutableResource):
             self.setShowAsOption(opts["showAsOption"], {"sync": False})
         if "showAsSocket" in opts:
             self.setShowAsSocket(opts["showAsSocket"], {"sync": False})
+        if opts.get("optionsFrom") is not None:
+            self.setOptionsFrom(opts["optionsFrom"], {"sync": False})
+        if opts.get("visibleWhen") is not None:
+            self.setVisibleWhen(opts["visibleWhen"], {"sync": False})
 
     @property
     def id(self):
@@ -112,6 +119,49 @@ class ActionParameter(MutableResource):
         self._notify_change(opts)
         return self
 
+    def setOptionsFrom(self, optionsFrom, opts=None):
+        """Populate this (enum) parameter's dropdown from a catalog
+        Collection instead of (or in addition to) a fixed enumValues list
+        (plan v2.3 §1.3). Only valid when type is "enum".
+        `optionsFrom`: {"collection": str, "value": str, "label": str, "filter"?: list, "strict"?: bool}."""
+        if not isinstance(optionsFrom, dict):
+            raise ValueError("ActionParameter optionsFrom must be a dict")
+        collection = optionsFrom.get("collection")
+        value = optionsFrom.get("value")
+        label = optionsFrom.get("label")
+        filter_ = optionsFrom.get("filter")
+        strict = optionsFrom.get("strict")
+        if not isinstance(collection, str) or len(collection) == 0:
+            raise ValueError(f'ActionParameter "{self._id}": optionsFrom.collection must be a non-empty string')
+        if not isinstance(value, str) or len(value) == 0:
+            raise ValueError(f'ActionParameter "{self._id}": optionsFrom.value must be a non-empty string')
+        if not isinstance(label, str) or len(label) == 0:
+            raise ValueError(f'ActionParameter "{self._id}": optionsFrom.label must be a non-empty string')
+        if filter_ is not None and not isinstance(filter_, list):
+            raise ValueError(f'ActionParameter "{self._id}": optionsFrom.filter must be a list')
+        resolved = {"collection": collection, "value": value, "label": label}
+        if filter_ is not None:
+            resolved["filter"] = filter_
+        if strict is not None:
+            resolved["strict"] = bool(strict)
+        self._optionsFrom = resolved
+        self._notify_change(opts)
+        return self
+
+    def setVisibleWhen(self, visibleWhen, opts=None):
+        """Declarative visibility condition, evaluated by the flow editor
+        against the current values of the *other* parameters of the same
+        action. Replaces the old "one action, several behaviors" mutation
+        pattern; see docs/PLAN_MIGRACION_PLUGINS_V2.md #1.2."""
+        assert_valid_visible_when_condition(visibleWhen, f'ActionParameter "{self._id}"')
+        self._visibleWhen = visibleWhen
+        self._notify_change(opts)
+        return self
+
+    @property
+    def visibleWhen(self):
+        return self._visibleWhen
+
     def _assert_unique_enum_values(self):
         seen_values = set()
         for item in self._enumValues:
@@ -143,8 +193,11 @@ class ActionParameter(MutableResource):
     def export(self) -> dict:
         if not self._name:
             raise ValueError("ActionParameter requires a name")
-        if self._type == "enum" and (not self._enumValues or len(self._enumValues) == 0):
-            raise ValueError(f'ActionParameter "{self._id}" of type enum requires enumValues')
+        has_enum_values = bool(self._enumValues)
+        if self._type == "enum" and not has_enum_values and not self._optionsFrom:
+            raise ValueError(f'ActionParameter "{self._id}" of type enum requires enumValues or optionsFrom')
+        if self._optionsFrom and self._type != "enum":
+            raise ValueError(f'ActionParameter "{self._id}" has optionsFrom but is not of type enum')
 
         flags = self._resolved_display()
         show_as_option = flags["showAsOption"]
@@ -174,5 +227,9 @@ class ActionParameter(MutableResource):
             obj["defaultValue"] = self._defaultValue
         if self._enumValues is not None:
             obj["enumValues"] = [item.export() for item in self._enumValues]
+        if self._optionsFrom is not None:
+            obj["optionsFrom"] = self._optionsFrom
+        if self._visibleWhen is not None:
+            obj["visibleWhen"] = self._visibleWhen
 
         return obj

@@ -3,8 +3,10 @@ import secrets
 
 from .action import Action
 from .event import Event
+from .collection import Collection
 from .mutable_resource import MutableResource
 from .color import normalize_optional_color
+from .i18n import assert_valid_default_locale, assert_valid_translation, assert_within_limits
 
 EXTERNAL_ID_RE = re.compile(r"^[a-zA-Z0-9._-]{1,128}$")
 
@@ -32,8 +34,12 @@ class Subdevice(MutableResource):
         self._unauthorized_message = None
         self._degraded = False
         self._degraded_message = None
+        self._default_locale = None
+        self._i18n = {}
         self._actions = {}
         self._events = {}
+        self._collections = {}
+        self._collection_listener_unsubs = {}
         self._host = None
         self._host_listener_unsub = None
         self._action_listener_unsubs = {}
@@ -62,6 +68,8 @@ class Subdevice(MutableResource):
             self._bind_action(action)
         for event in self._events.values():
             self._bind_event(event)
+        for collection in self._collections.values():
+            self._bind_collection(collection)
         return self
 
     def _unbind_host(self):
@@ -166,6 +174,46 @@ class Subdevice(MutableResource):
         self._notify_change(opts)
         return self
 
+    def setDefaultLocale(self, locale, opts=None):
+        """Locale that name/description base text is written in. Purely
+        documentary; defaults to "en" server-side when omitted."""
+        assert_valid_default_locale(locale, f'Subdevice "{self.externalId}"')
+        self._default_locale = locale
+        self._notify_change(opts)
+        return self
+
+    def setTranslations(self, translations, opts=None):
+        """Replace the whole i18n annex (translations of this subdevice's
+        own name/description — its actions/events carry their own annex)."""
+        if not isinstance(translations, dict):
+            raise ValueError(f'Subdevice "{self.externalId}": translations must be a dict keyed by locale')
+        next_i18n = {}
+        for locale, translation in translations.items():
+            next_i18n[locale] = assert_valid_translation(
+                locale,
+                translation,
+                allowed_groups=["name", "description"],
+                label=f'Subdevice "{self.externalId}"',
+            )
+        assert_within_limits(next_i18n, f'Subdevice "{self.externalId}"')
+        self._i18n = next_i18n
+        self._notify_change(opts)
+        return self
+
+    def addTranslation(self, locale, translation, opts=None):
+        """Add/replace a single locale's translation without touching the others."""
+        merged = dict(self._i18n)
+        merged[locale] = translation
+        return self.setTranslations(merged, opts)
+
+    @property
+    def defaultLocale(self):
+        return self._default_locale
+
+    @property
+    def i18n(self):
+        return self._i18n
+
     def setConnected(self, connected, opts=None):
         self._connected = bool(connected)
         self._notify_change(opts)
@@ -175,7 +223,8 @@ class Subdevice(MutableResource):
         """Live-set the "unauthorized" status (e.g. expired/revoked credentials).
         Only meaningful while `connected` is True; the server hides status while
         disconnected regardless of this flag. If both unauthorized and degraded
-        are set, unauthorized wins. `opts` may include `message` and `sync`."""
+        are set, unauthorized wins. `opts` may include `message` (a plain string
+        or a `{locale: string}` map — see docs-drafts/i18n-catalogs.md) and `sync`."""
         opts = opts or {}
         self._unauthorized = bool(value)
         self._unauthorized_message = opts.get("message") if self._unauthorized else None
@@ -185,7 +234,8 @@ class Subdevice(MutableResource):
     def setDegraded(self, value, opts=None):
         """Live-set the "degraded" status (e.g. rate limited, partial
         functionality). Only meaningful while `connected` is True and while not
-        unauthorized. `opts` may include `message` and `sync`."""
+        unauthorized. `opts` may include `message` (a plain string or a
+        `{locale: string}` map) and `sync`."""
         opts = opts or {}
         self._degraded = bool(value)
         self._degraded_message = opts.get("message") if self._degraded else None
@@ -227,6 +277,45 @@ class Subdevice(MutableResource):
             self._unbind_event(event)
         self._notify_change(opts)
         return self
+
+    def _bind_collection(self, collection):
+        if collection in self._collection_listener_unsubs:
+            return
+        self._collection_listener_unsubs[collection] = collection.onChange(
+            lambda opts: self._notify_change(opts)
+        )
+
+    def _unbind_collection(self, collection):
+        unsub = self._collection_listener_unsubs.pop(collection, None)
+        if unsub:
+            unsub()
+
+    def addCollection(self, collection, opts=None):
+        """Publish a catalog collection (plan v2.3 §1.3) so enum parameters
+        on this subdevice's actions/events can reference it via `optionsFrom`."""
+        if not isinstance(collection, Collection):
+            raise TypeError("collection must be a Collection instance")
+        self._collections[collection.id] = collection
+        self._bind_collection(collection)
+        self._notify_change(opts)
+        return self
+
+    def removeCollection(self, collection_or_id, opts=None):
+        collection_id = (
+            collection_or_id if isinstance(collection_or_id, str) else getattr(collection_or_id, "id", None)
+        )
+        collection = self._collections.pop(collection_id, None) if collection_id else None
+        if collection:
+            self._unbind_collection(collection)
+        self._notify_change(opts)
+        return self
+
+    def getCollection(self, collection_id):
+        return self._collections.get(collection_id)
+
+    @property
+    def collections(self):
+        return dict(self._collections)
 
     def getAction(self, action_id):
         return self._actions.get(action_id)
@@ -331,6 +420,14 @@ class Subdevice(MutableResource):
             result["color"] = self._color
         if self._metadata is not None:
             result["metadata"] = self._metadata
+        if self._default_locale is not None:
+            result["defaultLocale"] = self._default_locale
+        if self._i18n:
+            result["i18n"] = self._i18n
         result["actions"] = [action.export() for action in self.getActionsArray()]
         result["events"] = [event.export() for event in self.getEventsArray()]
+        if self._collections:
+            result["collections"] = {
+                collection_id: collection.export() for collection_id, collection in self._collections.items()
+            }
         return result
