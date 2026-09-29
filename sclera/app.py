@@ -506,6 +506,10 @@ class App(ResourceHost):
 
         channel_key = self._emitter_channel_keys.get(event_id)
         if not channel_key:
+            print(
+                f"[sclera/app] No emitter channel key for {event_id} — cannot send authGrant",
+                flush=True,
+            )
             return
 
         ephemeral = ec.generate_private_key(ec.SECP256R1())

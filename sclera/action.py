@@ -8,6 +8,7 @@ from .resource_id import parse_resource_ctor_arg, require_resource_id
 from .color import normalize_optional_color
 from .output_schema_validate import validate_action_result
 from .i18n import assert_valid_default_locale, assert_valid_translation, assert_within_limits
+from .visible_when import assert_valid_visible_when_references
 from .annotations import assert_valid_annotations, resolve_annotations
 from .visible_when import assert_valid_visible_when_references
 
