@@ -10,6 +10,7 @@ from .event_payload_variable import EventPayloadVariable
 from .event_parameter import EventParameter
 from .event_parameter_match import match_event_parameters, match_values_from_payload
 from .subdevice import Subdevice
+from .collection import Collection
 from .mutable_resource import MutableResource
 from .resource_change_notifier import ResourceChangeNotifier
 from .subdevice_id import SUBDEVICE_ID_SEP, build_subdevice_public_id
@@ -31,6 +32,7 @@ __all__ = [
     "match_event_parameters",
     "match_values_from_payload",
     "Subdevice",
+    "Collection",
     "MutableResource",
     "ResourceChangeNotifier",
     "build_subdevice_public_id",

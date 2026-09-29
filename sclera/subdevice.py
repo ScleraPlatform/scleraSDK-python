@@ -3,6 +3,7 @@ import secrets
 
 from .action import Action
 from .event import Event
+from .collection import Collection
 from .mutable_resource import MutableResource
 from .color import normalize_optional_color
 from .i18n import assert_valid_default_locale, assert_valid_translation, assert_within_limits
@@ -37,6 +38,8 @@ class Subdevice(MutableResource):
         self._i18n = {}
         self._actions = {}
         self._events = {}
+        self._collections = {}
+        self._collection_listener_unsubs = {}
         self._host = None
         self._host_listener_unsub = None
         self._action_listener_unsubs = {}
@@ -65,6 +68,8 @@ class Subdevice(MutableResource):
             self._bind_action(action)
         for event in self._events.values():
             self._bind_event(event)
+        for collection in self._collections.values():
+            self._bind_collection(collection)
         return self
 
     def _unbind_host(self):
@@ -273,6 +278,45 @@ class Subdevice(MutableResource):
         self._notify_change(opts)
         return self
 
+    def _bind_collection(self, collection):
+        if collection in self._collection_listener_unsubs:
+            return
+        self._collection_listener_unsubs[collection] = collection.onChange(
+            lambda opts: self._notify_change(opts)
+        )
+
+    def _unbind_collection(self, collection):
+        unsub = self._collection_listener_unsubs.pop(collection, None)
+        if unsub:
+            unsub()
+
+    def addCollection(self, collection, opts=None):
+        """Publish a catalog collection (plan v2.3 §1.3) so enum parameters
+        on this subdevice's actions/events can reference it via `optionsFrom`."""
+        if not isinstance(collection, Collection):
+            raise TypeError("collection must be a Collection instance")
+        self._collections[collection.id] = collection
+        self._bind_collection(collection)
+        self._notify_change(opts)
+        return self
+
+    def removeCollection(self, collection_or_id, opts=None):
+        collection_id = (
+            collection_or_id if isinstance(collection_or_id, str) else getattr(collection_or_id, "id", None)
+        )
+        collection = self._collections.pop(collection_id, None) if collection_id else None
+        if collection:
+            self._unbind_collection(collection)
+        self._notify_change(opts)
+        return self
+
+    def getCollection(self, collection_id):
+        return self._collections.get(collection_id)
+
+    @property
+    def collections(self):
+        return dict(self._collections)
+
     def getAction(self, action_id):
         return self._actions.get(action_id)
 
@@ -382,4 +426,8 @@ class Subdevice(MutableResource):
             result["i18n"] = self._i18n
         result["actions"] = [action.export() for action in self.getActionsArray()]
         result["events"] = [event.export() for event in self.getEventsArray()]
+        if self._collections:
+            result["collections"] = {
+                collection_id: collection.export() for collection_id, collection in self._collections.items()
+            }
         return result
