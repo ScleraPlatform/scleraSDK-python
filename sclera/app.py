@@ -13,6 +13,7 @@ from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from .resource_host import ResourceHost
 from .subdevice import Subdevice
 from .color import normalize_optional_color
+from .i18n import assert_valid_default_locale
 from .event_parameter_match import match_event_parameters
 
 
@@ -44,6 +45,7 @@ class App(ResourceHost):
         self._webhookSigningSecret = webhookSigningSecret
         self._isHub = bool(isHub)
         self._color = None
+        self._default_locale = None
         self._subdevice_actions = {}
         self._event_handlers = {}
 
@@ -61,9 +63,20 @@ class App(ResourceHost):
         self._color = normalize_optional_color(color)
         return self
 
+    def setDefaultLocale(self, locale):
+        """Locale that this connection's statusMessage base text is written
+        in. Purely documentary; defaults to "en" server-side when omitted."""
+        assert_valid_default_locale(locale, "App")
+        self._default_locale = locale
+        return self
+
+    @property
+    def defaultLocale(self):
+        return self._default_locale
+
     async def registerConnectionProfile(self):
-        if self._color is None:
-            return {"success": True, "color": None}
+        if self._color is None and self._default_locale is None:
+            return {"success": True, "color": None, "defaultLocale": None}
         async with httpx.AsyncClient() as client:
             response = await client.put(
                 self._rest(f"/oauth/apps/{self._clientId}/profile"),
@@ -71,7 +84,7 @@ class App(ResourceHost):
                     "Authorization": self._basic_auth(),
                     "Content-Type": "application/json",
                 },
-                json={"color": self._color},
+                json={"color": self._color, "defaultLocale": self._default_locale},
             )
             response.raise_for_status()
             return response.json()
@@ -100,7 +113,7 @@ class App(ResourceHost):
             )
             response.raise_for_status()
             result = response.json()
-        if self._color is not None:
+        if self._color is not None or self._default_locale is not None:
             await self.registerConnectionProfile()
         return result
 
@@ -141,7 +154,7 @@ class App(ResourceHost):
             )
             response.raise_for_status()
             result = response.json()
-        if self._color is not None:
+        if self._color is not None or self._default_locale is not None:
             await self.registerConnectionProfile()
         return result
 
