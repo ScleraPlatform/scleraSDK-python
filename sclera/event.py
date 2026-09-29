@@ -4,6 +4,7 @@ from .event_parameter_match import match_values_from_payload
 from .output_schema_validate import validate_event_payload
 from .mutable_resource import MutableResource
 from .resource_id import parse_resource_ctor_arg, require_resource_id
+from .i18n import assert_valid_default_locale, assert_valid_translation, assert_within_limits
 
 
 class Event(MutableResource):
@@ -20,6 +21,8 @@ class Event(MutableResource):
         self._registered_emitters = set()
         self._payload_var_unsubs = {}
         self._param_unsubs = {}
+        self._default_locale = None
+        self._i18n = {}
 
         if opts.get("name"):
             self.setName(opts["name"], {"sync": False})
@@ -112,6 +115,57 @@ class Event(MutableResource):
     @property
     def parameters(self):
         return list(self._parameters)
+
+    def setDefaultLocale(self, locale, opts=None):
+        """Locale that name/description/payload/parameter/enum base text is
+        written in. Purely documentary; defaults to "en" server-side when
+        omitted."""
+        assert_valid_default_locale(locale, f'Event "{self._id}"')
+        self._default_locale = locale
+        self._notify_change(opts)
+        return self
+
+    def _allowed_ids(self):
+        return {
+            "payload_ids": {v.id for v in self._payload_variables},
+            "parameter_ids": {p.id for p in self._parameters},
+            "enum_parameter_ids": {p.id for p in self._parameters if p.type == "enum"},
+        }
+
+    def setTranslations(self, translations, opts=None):
+        """Replace the whole i18n annex with `translations` (keyed by
+        locale). Validates that every referenced payload/parameter/enum id
+        actually exists on this event."""
+        if not isinstance(translations, dict):
+            raise ValueError(f'Event "{self._id}": translations must be a dict keyed by locale')
+        ids = self._allowed_ids()
+        next_i18n = {}
+        for locale, translation in translations.items():
+            next_i18n[locale] = assert_valid_translation(
+                locale,
+                translation,
+                allowed_groups=["name", "description", "payload", "parameters", "enumValues"],
+                label=f'Event "{self._id}"',
+                **ids,
+            )
+        assert_within_limits(next_i18n, f'Event "{self._id}"')
+        self._i18n = next_i18n
+        self._notify_change(opts)
+        return self
+
+    def addTranslation(self, locale, translation, opts=None):
+        """Add/replace a single locale's translation without touching the others."""
+        merged = dict(self._i18n)
+        merged[locale] = translation
+        return self.setTranslations(merged, opts)
+
+    @property
+    def defaultLocale(self):
+        return self._default_locale
+
+    @property
+    def i18n(self):
+        return self._i18n
 
     def _bindClient(self, client):
         self._client = client
@@ -277,5 +331,10 @@ class Event(MutableResource):
                 "type": "object",
                 "properties": {p.id: p.export() for p in self._parameters},
             }
+
+        if self._default_locale is not None:
+            obj["defaultLocale"] = self._default_locale
+        if self._i18n:
+            obj["i18n"] = self._i18n
 
         return obj

@@ -18,6 +18,7 @@ from .subdevice_id import build_subdevice_public_id
 from .sync_options import normalize_register_opts
 from .color import normalize_optional_color
 from .event_parameter_match import match_event_parameters
+from .i18n import assert_valid_default_locale
 
 SYNC_DEBOUNCE_MS = 50
 
@@ -43,6 +44,7 @@ class ScleraClient(ResourceHost):
         self._unauthorized_message = None
         self._degraded = False
         self._degraded_message = None
+        self._default_locale = None
         self._event_handlers = {}
         self._listen_task = None
 
@@ -72,11 +74,24 @@ class ScleraClient(ResourceHost):
     def scheduleConnectionProfileSync(self, opts=None):
         self._schedule_resource_sync("connectionProfile", opts)
 
+    def setDefaultLocale(self, locale):
+        """Locale that this connection's statusMessage base text is written
+        in. Purely documentary; defaults to "en" server-side when omitted."""
+        assert_valid_default_locale(locale, "Connection")
+        self._default_locale = locale
+        self.scheduleConnectionProfileSync()
+        return self
+
+    @property
+    def defaultLocale(self):
+        return self._default_locale
+
     def setUnauthorized(self, value, opts=None):
         """Live-set the "unauthorized" status for this connection itself (as
         opposed to one of its subdevices). Only meaningful while connected; the
         server hides status while disconnected regardless of this flag. If both
-        unauthorized and degraded are set, unauthorized wins."""
+        unauthorized and degraded are set, unauthorized wins. `opts` may include
+        `message` (a plain string or a `{locale: string}` map) and `sync`."""
         opts = opts or {}
         self._unauthorized = bool(value)
         self._unauthorized_message = opts.get("message") if self._unauthorized else None
@@ -220,7 +235,8 @@ class ScleraClient(ResourceHost):
         subdevice._refresh_event_bindings()
 
     def _emitter_channel_key(self, emitter_id, event_id):
-        return f"{emitter_id}:{event_id}" if emitter_id else event_id
+        resolved = self._normalize_emitter_key(emitter_id)
+        return f"{resolved}:{event_id}" if resolved else event_id
 
     async def _ensure_hub_client_id(self):
         if self._hub_client_id:
@@ -300,13 +316,13 @@ class ScleraClient(ResourceHost):
 
     async def registerConnectionProfile(self, opts=None):
         sync_opts = normalize_register_opts(opts)
-        if self._color is None:
-            return {"ok": True, "localOnly": True, "color": None}
+        if self._color is None and self._default_locale is None:
+            return {"ok": True, "localOnly": True, "color": None, "defaultLocale": None}
         if not sync_opts["sync"]:
-            return {"ok": True, "localOnly": True, "color": self._color}
+            return {"ok": True, "localOnly": True, "color": self._color, "defaultLocale": self._default_locale}
         return await self.sendAndWaitForResponse(
             "connection/setProfile",
-            {"color": self._color},
+            {"color": self._color, "defaultLocale": self._default_locale},
         )
 
     async def registerConnectionStatus(self, opts=None):
@@ -376,7 +392,7 @@ class ScleraClient(ResourceHost):
             await self.registerEvents(None, {"replace": True, "sync": True})
         if self.getSubdevices():
             await self.registerSubdevices(None, {"replace": True, "sync": True})
-        if self._color is not None:
+        if self._color is not None or self._default_locale is not None:
             await self.registerConnectionProfile({"sync": True})
         if self.statusValue is not None:
             await self.registerConnectionStatus({"sync": True})
@@ -514,6 +530,7 @@ class ScleraClient(ResourceHost):
                 self._bind_catalog_event(event)
         event_list = self.getEvents()
 
+        await self._ensure_hub_client_id()
         for event in event_list:
             key = self._emitter_channel_key(None, event.id)
             if key not in self._emitter_channel_keys:
@@ -627,6 +644,10 @@ class ScleraClient(ResourceHost):
         if emitter_id is None or emitter_id == "":
             return None
         if self._hub_client_id and emitter_id == self._hub_client_id:
+            return None
+        if self._config.get("deviceId") and emitter_id == self._config.get("deviceId"):
+            return None
+        if ":" not in str(emitter_id):
             return None
         return emitter_id
 
@@ -766,9 +787,14 @@ class ScleraClient(ResourceHost):
         if not listener_client_id or not listener_pub_key or not event_id:
             return
 
+        await self._ensure_hub_client_id()
         key = self._emitter_channel_key(emitter_id, event_id)
         channel_key = self._emitter_channel_keys.get(key)
         if not channel_key:
+            print(
+                f"[sclera] No emitter channel key for {key} — cannot send authGrant",
+                flush=True,
+            )
             return
 
         ephemeral = ec.generate_private_key(ec.SECP256R1())
