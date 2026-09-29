@@ -9,6 +9,7 @@ from .color import normalize_optional_color
 from .output_schema_validate import validate_action_result
 from .i18n import assert_valid_default_locale, assert_valid_translation, assert_within_limits
 from .annotations import assert_valid_annotations, resolve_annotations
+from .visible_when import assert_valid_visible_when_references
 
 
 def normalize_exec_result(raw, outputs, action_id):
@@ -331,6 +332,7 @@ class Action(MutableResource):
             obj["annotations"] = dict(self._annotations)
         if self._parameters:
             obj["parameters"] = [p.export() for p in self._parameters]
+            assert_valid_visible_when_references(obj["parameters"], f'Action "{self._id}"')
         if self._outputs:
             obj["outputs"] = [o.export() for o in self._outputs]
         if self._default_locale is not None:
