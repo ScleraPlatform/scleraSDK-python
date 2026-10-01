@@ -38,6 +38,7 @@ class Action(MutableResource):
         self._name = None
         self._description = None
         self._color = None
+        self._hidden = None
         self._annotations = None
         self._parameters = []
         self._outputs = []
@@ -53,6 +54,8 @@ class Action(MutableResource):
             self.setDescription(opts["description"], {"sync": False})
         if opts.get("color") is not None:
             self.setColor(opts["color"], {"sync": False})
+        if "hidden" in opts and opts["hidden"] is not None:
+            self.setHidden(opts["hidden"], {"sync": False})
         if opts.get("annotations") is not None:
             self.setAnnotations(opts["annotations"], {"sync": False})
         if opts.get("exec"):
@@ -108,6 +111,19 @@ class Action(MutableResource):
         self._color = normalize_optional_color(color)
         self._notify_change(opts)
         return self
+
+    def setHidden(self, hidden, opts=None):
+        """When True, the flow editor omits this action from the palette.
+        Existing nodes and exec still work."""
+        if not isinstance(hidden, bool):
+            raise ValueError("Action hidden must be a bool")
+        self._hidden = hidden
+        self._notify_change(opts)
+        return self
+
+    @property
+    def hidden(self):
+        return self._hidden
 
     def setAnnotations(self, annotations, opts=None):
         """MCP-style hints (`readOnly` / `destructive` / `idempotent`), all
@@ -329,6 +345,8 @@ class Action(MutableResource):
             obj["description"] = self._description
         if self._color is not None:
             obj["color"] = self._color
+        if self._hidden:
+            obj["hidden"] = True
         if self._annotations is not None:
             obj["annotations"] = dict(self._annotations)
         if self._parameters:
