@@ -1,7 +1,9 @@
+import asyncio
 import base64
 import hashlib
 import hmac
 import json
+import random
 import secrets
 import time
 
@@ -31,6 +33,7 @@ class App(ResourceHost):
         webhookSigningSecret=None,
         isHub=False,
         color=None,
+        heartbeat=True,
         actions=None,
         events=None,
         subdevices=None,
@@ -48,6 +51,8 @@ class App(ResourceHost):
         self._default_locale = None
         self._subdevice_actions = {}
         self._event_handlers = {}
+        self._heartbeat_enabled = heartbeat is not False
+        self._heartbeat_task = None
 
         self._ecdh_private = ec.generate_private_key(ec.SECP256R1())
         self._emitter_channel_keys = {}
@@ -58,6 +63,13 @@ class App(ResourceHost):
 
         if color is not None:
             self.setColor(color)
+        self._ensure_heartbeat()
+
+    def close(self):
+        """Stop the periodic liveness heartbeat. Call this when shutting down."""
+        if self._heartbeat_task is not None:
+            self._heartbeat_task.cancel()
+            self._heartbeat_task = None
 
     def setColor(self, color):
         self._color = normalize_optional_color(color)
@@ -90,8 +102,42 @@ class App(ResourceHost):
             return response.json()
 
     def _rest(self, path):
+        self._ensure_heartbeat()
         normalized = path if path.startswith("/") else f"/{path}"
         return f"{self._scleraUrl}{self._apiBasePath}{normalized}"
+
+    def _ensure_heartbeat(self):
+        if not self._heartbeat_enabled or self._heartbeat_task is not None:
+            return
+        if not self._clientId or not self._clientSecret:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._heartbeat_task = loop.create_task(self._heartbeat_loop())
+
+    async def _heartbeat_loop(self):
+        while True:
+            try:
+                await self._send_heartbeat()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                print(f"[sclera/app] heartbeat failed: {exc}", flush=True)
+            await asyncio.sleep(30 + random.random() * 5)
+
+    async def _send_heartbeat(self):
+        async with httpx.AsyncClient() as client:
+            response = await client.post(
+                self._rest("/oauth/heartbeat"),
+                headers={
+                    "Authorization": self._basic_auth(),
+                    "Content-Type": "application/json",
+                },
+                json={},
+            )
+            response.raise_for_status()
 
     async def registerActions(self, actions=None, replace=True):
         if actions:
@@ -245,7 +291,22 @@ class App(ResourceHost):
                 json=body,
             )
             response.raise_for_status()
-            return response.json()
+            result = response.json()
+
+        grants = result.get("pendingAuthGrants") if isinstance(result, dict) else None
+        if isinstance(grants, list):
+            for grant in grants:
+                try:
+                    await self._send_auth_grant(
+                        grant.get("listenerClientId"),
+                        grant.get("listenerPubKey"),
+                        grant.get("eventId"),
+                        grant.get("subscriptionId"),
+                        grant.get("emitterId") or emitterId,
+                    )
+                except Exception as exc:
+                    print(f"[sclera/app] Failed to send pending authGrant: {exc}", flush=True)
+        return result
 
     async def subscribeToEvent(self, emitterId, eventId, handler=None, parameters=None):
         if isinstance(handler, dict) and parameters is None and "handler" in handler:
